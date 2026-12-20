@@ -41,7 +41,7 @@ FreeBSD packages don't include plasma-nm, so it has to be built from source
 (about 10-20 minutes):
 
 ```sh
-git clone <this repo> && cd freebsd-nmd
+git clone https://github.com/b3nzobash/freebsd-nmd && cd freebsd-nmd
 sudo sh build-plasma-nm.sh   # networkmanager-qt, modemmanager-qt, plasma-nm
 sudo sh install.sh           # nmd + rc.d + D-Bus policy, enables and starts it
 ```
