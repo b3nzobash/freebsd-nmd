@@ -55,7 +55,7 @@ Members of the `wheel` group can control the network (see
 What `build-plasma-nm.sh` does, if you want to do it by hand:
 
 1. installs the ModemManager API headers from `modemmanager/` (ModemManagerQt
-   needs only the headers; they are from ModemManager 1.22.0, LGPL-2.1)
+   needs only the headers; they are unmodified copies from ModemManager 1.22.0, see License below)
 2. builds `libnm-stub/libnmstub.so.0`: the few libnm functions plasma-nm links
    against that `networkmanager-shim` doesn't have (VPN import and similar,
    they just return "not supported")
@@ -90,3 +90,9 @@ sysrc iwlwifi_sleep_pci="pci0:0:20:3"   # your card: pciconf -l | grep iwlwifi
 
 [freebsd-bluezd](https://github.com/b3nzobash/freebsd-bluezd): the same idea for Bluetooth (KDE's
 Bluedevil applet).
+
+## License
+
+BSD-2-Clause (see `LICENSE`), except `modemmanager/`: those are unmodified
+ModemManager 1.22.0 headers under their own licenses (GPL-2.0-or-later or
+LGPL-2.1-or-later, as stated at the top of each file).
