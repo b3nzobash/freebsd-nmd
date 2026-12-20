@@ -1,0 +1,78 @@
+#!/bin/sh
+
+# PROVIDE: iwlwifi_sleep
+# REQUIRE: netif
+# KEYWORD: nojail suspend resume
+#
+# if_iwlwifi (LinuxKPI, AX211 "so-a0-hr-b0") does not survive S3: after
+# resume the card is dead ("Queue 2 is stuck", "Timeout waiting for
+# hardware access", firmware SYSASSERT) and only a reboot helped.
+# So: before sleep tear wlan0 down and detach the card, after resume
+# re-attach it fresh and bring wlan0 back (wpa_supplicant + DHCP via netif).
+# nmd reconnects to the new wpa_supplicant by itself.
+#
+# rc.conf:  iwlwifi_sleep_enable="YES"
+# Log: /var/log/messages, tag iwlwifi_sleep
+
+. /etc/rc.subr
+
+name="iwlwifi_sleep"
+desc="Reload iwlwifi around suspend/resume"
+rcvar="iwlwifi_sleep_enable"
+start_cmd=":"
+stop_cmd=":"
+suspend_cmd="iwlwifi_sleep_suspend"
+resume_cmd="iwlwifi_sleep_resume"
+extra_commands="suspend resume"
+
+load_rc_config $name
+: ${iwlwifi_sleep_enable:="NO"}
+: ${iwlwifi_sleep_wlan:="wlan0"}
+: ${iwlwifi_sleep_dev:="iwlwifi0"}
+: ${iwlwifi_sleep_pci:="pci0:0:20:3"}
+
+_log() { /usr/bin/logger -t iwlwifi_sleep "$*"; }
+
+iwlwifi_sleep_suspend()
+{
+	if ifconfig ${iwlwifi_sleep_wlan} >/dev/null 2>&1; then
+		/etc/rc.d/netif stop ${iwlwifi_sleep_wlan} >/dev/null 2>&1
+		ifconfig ${iwlwifi_sleep_wlan} destroy >/dev/null 2>&1
+	fi
+	# kldunload if_iwlwifi always says "Device busy"; a forced detach
+	# runs the same teardown and the attach after resume re-inits the
+	# card and reloads its firmware from scratch
+	if devctl detach -f ${iwlwifi_sleep_dev} >/dev/null 2>&1; then
+		_log "suspend: ${iwlwifi_sleep_dev} detached"
+	else
+		_log "suspend: detach of ${iwlwifi_sleep_dev} failed"
+	fi
+}
+
+iwlwifi_sleep_resume()
+{
+	local n
+
+	if ! devinfo | grep -qw ${iwlwifi_sleep_dev}; then
+		devctl attach ${iwlwifi_sleep_pci} >/dev/null 2>&1 ||
+		    _log "resume: attach of ${iwlwifi_sleep_pci} failed"
+	fi
+
+	# wait for the net80211 parent (firmware load is asynchronous)
+	n=0
+	while ! sysctl -n net.wlan.devices 2>/dev/null | grep -qw iwlwifi0; do
+		n=$((n + 1))
+		[ $n -gt 50 ] && { _log "resume: iwlwifi0 did not attach"; return 1; }
+		sleep 0.2
+	done
+
+	/etc/rc.d/netif start ${iwlwifi_sleep_wlan} >/dev/null 2>&1
+
+	# Wi-Fi switched off in the applet: keep it off
+	if grep -q 'wifi=0' /var/db/nmd.state 2>/dev/null; then
+		ifconfig ${iwlwifi_sleep_wlan} down
+	fi
+	_log "resume: ${iwlwifi_sleep_dev} re-attached, ${iwlwifi_sleep_wlan} up after $((n * 2 / 10))s"
+}
+
+run_rc_command "$1"

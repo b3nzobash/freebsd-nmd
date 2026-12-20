@@ -1,0 +1,1904 @@
+#!/usr/local/bin/python3.12 -I
+# nmd — NetworkManager-compatible D-Bus service (org.freedesktop.NetworkManager)
+# for FreeBSD, so that KDE's plasma-nm applet/KCM (via NetworkManagerQt) works.
+#
+# Backend: wpa_supplicant control socket (scan, select/add/remove networks),
+# /etc/wpa_supplicant.conf (persistent store, edited in place, other blocks kept
+# verbatim), ifconfig/netstat for addresses and routes, dhclient is started by
+# devd on LINK_UP as usual.  Wired NICs are exported read-mostly (carrier/IP).
+#
+# Scope: Wi-Fi station (open / WPA-PSK / SAE via passphrase), Ethernet status,
+# Wi-Fi radio on/off, saved-connection editing (SSID, password, autoconnect),
+# SecretAgent prompt on wrong/missing password.  No VPN, no hotspot, no IPv6 cfg.
+
+import os, sys, re, time, socket, subprocess, syslog, uuid, signal, struct
+import warnings
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+DEBUG = '-d' in sys.argv
+USE_SESSION = '--session' in sys.argv
+STATE_FILE = '/var/db/nmd.state'          # testing on a private bus
+WPA_CONF = os.environ.get('NMD_WPA_CONF', '/etc/wpa_supplicant.conf')
+WPA_CTRL_DIR = '/var/run/wpa_supplicant'
+UUID_NS = uuid.UUID('6c3b6f1e-6b8e-4b7e-9d5c-6e6d64667362')
+
+NM = 'org.freedesktop.NetworkManager'
+NM_PATH = '/org/freedesktop/NetworkManager'
+IF_NM = NM
+IF_SETTINGS = NM + '.Settings'
+IF_CONN = NM + '.Settings.Connection'
+IF_DEV = NM + '.Device'
+IF_WIFI = NM + '.Device.Wireless'
+IF_WIRED = NM + '.Device.Wired'
+IF_AP = NM + '.AccessPoint'
+IF_AC = NM + '.Connection.Active'
+IF_IP4 = NM + '.IP4Config'
+IF_IP6 = NM + '.IP6Config'
+IF_AGENTMGR = NM + '.AgentManager'
+IF_AGENT = NM + '.SecretAgent'
+IF_DNS = NM + '.DnsManager'
+IF_PROPS = 'org.freedesktop.DBus.Properties'
+IF_OM = 'org.freedesktop.DBus.ObjectManager'
+
+# enums
+DEV_UNAVAILABLE, DEV_DISCONNECTED, DEV_PREPARE, DEV_CONFIG, DEV_NEED_AUTH, \
+    DEV_IP_CONFIG, DEV_ACTIVATED, DEV_DEACTIVATING, DEV_FAILED = 20, 30, 40, 50, 60, 70, 100, 110, 120
+REASON_NONE, REASON_USER, REASON_NO_SECRETS, REASON_SUPPLICANT_TIMEOUT, REASON_CARRIER = 0, 39, 7, 11, 40
+AC_ACTIVATING, AC_ACTIVATED, AC_DEACTIVATING, AC_DEACTIVATED = 1, 2, 3, 4
+NM_STATE_ASLEEP, NM_STATE_DISCONNECTED, NM_STATE_CONNECTING, NM_STATE_LOCAL, NM_STATE_GLOBAL = 10, 20, 40, 50, 70
+CONN_NONE, CONN_LIMITED, CONN_FULL = 1, 3, 4
+OBJ_NONE = dbus.ObjectPath('/')
+
+
+def log(msg, prio=syslog.LOG_INFO):
+    syslog.syslog(prio, msg)
+    if DEBUG:
+        print(time.strftime('%H:%M:%S'), msg, file=sys.stderr, flush=True)
+
+
+def dbg(msg):
+    if DEBUG:
+        print(time.strftime('%H:%M:%S'), msg, file=sys.stderr, flush=True)
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except Exception as e:
+        log('run %s: %s' % (cmd, e), syslog.LOG_WARNING)
+        return ''
+
+
+class NMError(dbus.exceptions.DBusException):
+    def __init__(self, name, msg=''):
+        super().__init__(msg or name, name=name)
+
+
+def props_dict(d):
+    return dbus.Dictionary(d, signature='sv')
+
+
+def ay(b):
+    return dbus.Array([dbus.Byte(x) for x in b], signature='y')
+
+
+def ip_to_u32(ip):
+    return dbus.UInt32(struct.unpack('<I', socket.inet_aton(ip))[0])
+
+
+def oa(paths):
+    return dbus.Array([dbus.ObjectPath(p) for p in paths], signature='o')
+
+
+def unwrap(v):
+    """dbus types -> python (bytes for ay)."""
+    if isinstance(v, dbus.Array) and v.signature == 'y':
+        return bytes(v)
+    if isinstance(v, (dbus.Array, list)):
+        return [unwrap(x) for x in v]
+    if isinstance(v, (dbus.Dictionary, dict)):
+        return {str(k): unwrap(x) for k, x in v.items()}
+    if isinstance(v, dbus.Boolean):
+        return bool(v)
+    if isinstance(v, (dbus.String, dbus.ObjectPath)):
+        return str(v)
+    if isinstance(v, (dbus.Byte, dbus.Int16, dbus.Int32, dbus.Int64, dbus.UInt16, dbus.UInt32, dbus.UInt64)):
+        return int(v)
+    if isinstance(v, dbus.ByteArray):
+        return bytes(v)
+    return v
+
+
+# ---------------------------------------------------------------- D-Bus base
+
+class PropObject(dbus.service.Object):
+    def __init__(self, bus, path):
+        self.path = path
+        super().__init__(bus, path)
+
+    def interfaces(self):
+        return {}
+
+    def props(self, iface):
+        return self.interfaces().get(iface, {})
+
+    def set_prop(self, iface, name, value):
+        raise NMError('org.freedesktop.DBus.Error.PropertyReadOnly', 'Property %s is read-only' % name)
+
+    @dbus.service.method(IF_PROPS, in_signature='ss', out_signature='v')
+    def Get(self, iface, name):
+        p = self.props(iface)
+        if name not in p:
+            raise NMError('org.freedesktop.DBus.Error.InvalidArgs', 'No such property ' + name)
+        return p[name]
+
+    @dbus.service.method(IF_PROPS, in_signature='s', out_signature='a{sv}')
+    def GetAll(self, iface):
+        return props_dict(self.props(iface))
+
+    @dbus.service.method(IF_PROPS, in_signature='ssv', out_signature='')
+    def Set(self, iface, name, value):
+        self.set_prop(iface, name, value)
+
+    @dbus.service.signal(IF_PROPS, signature='sa{sv}as')
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+    def changed(self, iface, *names):
+        p = self.props(iface)
+        ch = {n: p[n] for n in names if n in p}
+        if ch:
+            self.PropertiesChanged(iface, props_dict(ch), dbus.Array([], signature='s'))
+
+    def destroy(self):
+        try:
+            self.remove_from_connection()
+        except Exception:
+            pass
+
+
+class ObjManager(dbus.service.Object):
+    """org.freedesktop.DBus.ObjectManager at /org/freedesktop (NetworkManagerQt listens here)."""
+    def __init__(self, bus, core):
+        self.core = core
+        super().__init__(bus, '/org/freedesktop')
+
+    @dbus.service.method(IF_OM, out_signature='a{oa{sa{sv}}}')
+    def GetManagedObjects(self):
+        out = {}
+        for obj in self.core.managed():
+            out[dbus.ObjectPath(obj.path)] = dbus.Dictionary(
+                {i: props_dict(p) for i, p in obj.interfaces().items()}, signature='sa{sv}')
+        return dbus.Dictionary(out, signature='oa{sa{sv}}')
+
+    @dbus.service.signal(IF_OM, signature='oa{sa{sv}}')
+    def InterfacesAdded(self, path, ifaces):
+        pass
+
+    @dbus.service.signal(IF_OM, signature='oas')
+    def InterfacesRemoved(self, path, ifaces):
+        pass
+
+    def added(self, obj):
+        self.InterfacesAdded(dbus.ObjectPath(obj.path), dbus.Dictionary(
+            {i: props_dict(p) for i, p in obj.interfaces().items()}, signature='sa{sv}'))
+
+    def removed(self, obj):
+        self.InterfacesRemoved(dbus.ObjectPath(obj.path), dbus.Array(list(obj.interfaces()), signature='s'))
+
+
+# ---------------------------------------------------------------- wpa_supplicant
+
+class WpaCtrl:
+    """Minimal wpa_supplicant control-interface client (unix datagram)."""
+    _n = 0
+
+    def __init__(self, ifname, attach=False):
+        WpaCtrl._n += 1
+        self.dest = os.path.join(WPA_CTRL_DIR, ifname)
+        self.local = '/var/run/nmd-%d-%d' % (os.getpid(), WpaCtrl._n)
+        try:
+            os.unlink(self.local)
+        except FileNotFoundError:
+            pass
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.s.bind(self.local)
+        self.s.connect(self.dest)
+        self.s.settimeout(5)
+        if attach:
+            if self.request('ATTACH') != 'OK':
+                raise OSError('ATTACH failed')
+            self.s.setblocking(False)
+
+    def request(self, cmd):
+        self.s.send(cmd.encode())
+        while True:
+            r = self.s.recv(65536).decode(errors='replace')
+            if r.startswith('<'):          # unsolicited event on attached socket
+                continue
+            return r.strip() if '\n' not in r.strip() else r
+
+    def close(self):
+        try:
+            self.s.close()
+        finally:
+            try:
+                os.unlink(self.local)
+            except FileNotFoundError:
+                pass
+
+
+def wpa_quote(s):
+    return '"%s"' % s.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def ssid_hex(b):
+    return b.hex()
+
+
+# ---------------------------------------------------------------- wpa_supplicant.conf store
+
+class WpaConf:
+    """Keeps /etc/wpa_supplicant.conf: header lines + network blocks (raw text kept)."""
+    def __init__(self, path):
+        self.path = path
+        self.load()
+
+    def load(self):
+        try:
+            text = open(self.path).read()
+        except FileNotFoundError:
+            text = 'ctrl_interface=%s\n' % WPA_CTRL_DIR
+        self.header = []
+        self.blocks = []        # list of dict(raw=[lines], kv={})
+        cur = None
+        for line in text.splitlines():
+            st = line.strip()
+            if cur is None:
+                if st.startswith('network={'):
+                    cur = {'raw': [line], 'kv': {}, 'comments': {}}
+                else:
+                    self.header.append(line)
+            else:
+                cur['raw'].append(line)
+                if st == '}':
+                    self.blocks.append(cur)
+                    cur = None
+                elif '=' in st:
+                    k, v = st.split('=', 1)
+                    if k.startswith('#'):
+                        cur['comments'][k[1:].strip()] = v
+                    else:
+                        cur['kv'][k.strip()] = v
+        if cur is not None:
+            self.blocks.append(cur)
+
+    def save(self):
+        out = list(self.header)
+        while out and out[-1].strip() == '':
+            out.pop()
+        out.append('')
+        for b in self.blocks:
+            out.extend(b['raw'])
+        tmp = self.path + '.nmd-tmp'
+        with open(tmp, 'w') as f:
+            f.write('\n'.join(out) + '\n')
+        os.chmod(tmp, 0o600)
+        os.rename(tmp, self.path)
+
+    @staticmethod
+    def parse_ssid(v):
+        if v is None:
+            return None
+        v = v.strip()
+        if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+            return v[1:-1].encode()
+        if v.startswith('P"'):
+            return v[2:-1].encode()
+        try:
+            return bytes.fromhex(v)
+        except ValueError:
+            return v.encode()
+
+    def find(self, ssid):
+        for b in self.blocks:
+            if self.parse_ssid(b['kv'].get('ssid')) == ssid:
+                return b
+        return None
+
+    @staticmethod
+    def passphrase(b):
+        for src in (b['kv'], b['comments']):
+            v = src.get('psk', '').strip()
+            if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+                return v[1:-1]
+        v = b['kv'].get('sae_password', '').strip()
+        if v.startswith('"') and v.endswith('"'):
+            return v[1:-1]
+        return None
+
+    @staticmethod
+    def build(ssid, psk, key_mgmt, autoconnect, priority=None, hidden=False):
+        lines = ['network={']
+        try:
+            s = ssid.decode()
+            if s.isprintable() and '"' not in s:
+                lines.append('\tssid="%s"' % s)
+            else:
+                raise ValueError
+        except (UnicodeDecodeError, ValueError):
+            lines.append('\tssid=%s' % ssid.hex())
+        if hidden:
+            lines.append('\tscan_ssid=1')
+        if key_mgmt == 'NONE':
+            lines.append('\tkey_mgmt=NONE')
+        else:
+            if key_mgmt and key_mgmt != 'WPA-PSK':
+                lines.append('\tkey_mgmt=%s' % key_mgmt)
+            if psk is not None:
+                lines.append('\tpsk=%s' % wpa_quote(psk))
+        if priority is not None:
+            lines.append('\tpriority=%d' % priority)
+        if not autoconnect:
+            lines.append('\tdisabled=1')
+        lines.append('}')
+        b = {'raw': lines, 'kv': {}, 'comments': {}}
+        for l in lines[1:-1]:
+            k, v = l.strip().split('=', 1)
+            b['kv'][k] = v
+        return b
+
+
+# ---------------------------------------------------------------- objects
+
+class AccessPoint(PropObject):
+    def __init__(self, bus, path, bssid):
+        super().__init__(bus, path)
+        self.bssid = bssid
+        self.ssid = b''
+        self.freq = 0
+        self.level = -100
+        self.flags = ''
+        self.last_seen = int(time.monotonic())
+
+    def strength(self):
+        return max(0, min(100, 2 * (self.level + 100)))
+
+    def sec(self):
+        f = self.flags
+        privacy = 1 if ('WPA' in f or 'WEP' in f or 'RSN' in f or 'SAE' in f) else 0
+        wpa = rsn = 0
+        for grp in re.findall(r'\[([^\]]*)\]', f):
+            bits = 0
+            if 'PSK' in grp:
+                bits |= 0x100
+            if 'EAP' in grp:
+                bits |= 0x200
+            if 'SAE' in grp:
+                bits |= 0x400
+            if 'CCMP' in grp:
+                bits |= 0x8 | 0x80
+            if 'TKIP' in grp:
+                bits |= 0x4 | 0x40
+            if grp.startswith('WPA2') or grp.startswith('RSN') or grp.startswith('WPA3'):
+                rsn |= bits
+            elif grp.startswith('WPA'):
+                wpa |= bits
+        return privacy, wpa, rsn
+
+    def key_mgmt(self):
+        """wpa_supplicant key_mgmt for a new network to this AP."""
+        f = self.flags
+        if 'PSK' in f and 'SAE' in f:
+            return 'WPA-PSK SAE'
+        if 'SAE' in f:
+            return 'SAE'
+        if 'PSK' in f:
+            return 'WPA-PSK'
+        if 'EAP' in f:
+            return 'WPA-EAP'
+        if 'WEP' in f:
+            return 'WEP'
+        return 'NONE'
+
+    def interfaces(self):
+        privacy, wpa, rsn = self.sec()
+        return {IF_AP: {
+            'Flags': dbus.UInt32(privacy),
+            'WpaFlags': dbus.UInt32(wpa),
+            'RsnFlags': dbus.UInt32(rsn),
+            'Ssid': ay(self.ssid),
+            'Frequency': dbus.UInt32(self.freq),
+            'HwAddress': dbus.String(self.bssid.upper()),
+            'Mode': dbus.UInt32(2),
+            'MaxBitrate': dbus.UInt32(600000 if self.freq > 4000 else 144000),
+            'Bandwidth': dbus.UInt32(40 if self.freq > 4000 else 20),
+            'Strength': dbus.Byte(self.strength()),
+            'LastSeen': dbus.Int32(self.last_seen),
+        }}
+
+
+class IP4Config(PropObject):
+    def __init__(self, bus, path):
+        super().__init__(bus, path)
+        self.addrs = []   # (ip, prefix)
+        self.gateway = ''
+        self.dns = []
+
+    def interfaces(self):
+        return {IF_IP4: {
+            'Addresses': dbus.Array([dbus.Array([ip_to_u32(a), dbus.UInt32(p),
+                                                 ip_to_u32(self.gateway or '0.0.0.0')], signature='u')
+                                     for a, p in self.addrs], signature='au'),
+            'AddressData': dbus.Array([props_dict({'address': dbus.String(a), 'prefix': dbus.UInt32(p)})
+                                       for a, p in self.addrs], signature='a{sv}'),
+            'Gateway': dbus.String(self.gateway),
+            'Routes': dbus.Array([], signature='au'),
+            'RouteData': dbus.Array([], signature='a{sv}'),
+            'NameserverData': dbus.Array([props_dict({'address': dbus.String(d)}) for d in self.dns],
+                                         signature='a{sv}'),
+            'Nameservers': dbus.Array([ip_to_u32(d) for d in self.dns], signature='u'),
+            'Domains': dbus.Array([], signature='s'),
+            'Searches': dbus.Array([], signature='s'),
+            'DnsOptions': dbus.Array([], signature='s'),
+            'DnsPriority': dbus.Int32(100),
+            'WinsServerData': dbus.Array([], signature='s'),
+            'WinsServers': dbus.Array([], signature='u'),
+        }}
+
+
+class Connection(PropObject):
+    """A saved connection (Wi-Fi network block or the implicit wired one)."""
+    def __init__(self, bus, path, core, kind, ssid=None, ifname=None):
+        super().__init__(bus, path)
+        self.core = core
+        self.kind = kind            # 'wifi' | 'wired'
+        self.ssid = ssid
+        self.ifname = ifname
+        key = (b'wifi:' + ssid) if kind == 'wifi' else ('wired:%s' % ifname).encode()
+        self.uuid = str(uuid.uuid5(UUID_NS, key.hex()))
+        self.timestamp = 0
+
+    def block(self):
+        return self.core.conf.find(self.ssid) if self.kind == 'wifi' else None
+
+    def name(self):
+        if self.kind == 'wifi':
+            return self.ssid.decode(errors='replace')
+        return 'Wired connection (%s)' % self.ifname
+
+    def key_mgmt(self):
+        b = self.block()
+        km = (b['kv'].get('key_mgmt', 'WPA-PSK') if b else 'WPA-PSK').upper()
+        if 'NONE' in km:
+            return None
+        if 'SAE' in km and 'PSK' not in km:
+            return 'sae'
+        if 'EAP' in km:
+            return 'wpa-eap'
+        return 'wpa-psk'
+
+    def autoconnect(self):
+        b = self.block()
+        return not (b and b['kv'].get('disabled', '0').strip() == '1')
+
+    def settings(self, secrets=False):
+        c = {'id': dbus.String(self.name()), 'uuid': dbus.String(self.uuid),
+             'autoconnect': dbus.Boolean(self.autoconnect()),
+             'permissions': dbus.Array([], signature='s')}
+        if self.timestamp:
+            c['timestamp'] = dbus.UInt64(self.timestamp)
+        s = {'connection': props_dict(c),
+             'ipv4': props_dict({'method': 'auto', 'address-data': dbus.Array([], signature='a{sv}'),
+                                 'dns': dbus.Array([], signature='u'),
+                                 'route-data': dbus.Array([], signature='a{sv}')}),
+             'ipv6': props_dict({'method': 'ignore', 'address-data': dbus.Array([], signature='a{sv}'),
+                                 'route-data': dbus.Array([], signature='a{sv}')})}
+        if self.kind == 'wired':
+            c['type'] = dbus.String('802-3-ethernet')
+            c['interface-name'] = dbus.String(self.ifname)
+            s['802-3-ethernet'] = props_dict({'auto-negotiate': dbus.Boolean(True)})
+            return dbus.Dictionary(s, signature='sa{sv}')
+        c['type'] = dbus.String('802-11-wireless')
+        w = {'ssid': ay(self.ssid), 'mode': 'infrastructure'}
+        b = self.block()
+        if b and b['kv'].get('scan_ssid', '0').strip() == '1':
+            w['hidden'] = dbus.Boolean(True)
+        km = self.key_mgmt()
+        if km:
+            w['security'] = '802-11-wireless-security'
+            sec = {'key-mgmt': dbus.String(km), 'psk-flags': dbus.UInt32(0)}
+            if secrets and b:
+                p = WpaConf.passphrase(b)
+                if p is not None:
+                    sec['psk'] = dbus.String(p)
+            s['802-11-wireless-security'] = props_dict(sec)
+        s['802-11-wireless'] = props_dict(w)
+        s['connection'] = props_dict(c)
+        return dbus.Dictionary(s, signature='sa{sv}')
+
+    def interfaces(self):
+        return {IF_CONN: {'Unsaved': dbus.Boolean(False), 'Flags': dbus.UInt32(0),
+                          'Filename': dbus.String(WPA_CONF if self.kind == 'wifi' else '')}}
+
+    @dbus.service.method(IF_CONN, out_signature='a{sa{sv}}')
+    def GetSettings(self):
+        return self.settings(False)
+
+    @dbus.service.method(IF_CONN, in_signature='s', out_signature='a{sa{sv}}')
+    def GetSecrets(self, setting_name):
+        s = self.settings(True)
+        if setting_name and setting_name in s:
+            return dbus.Dictionary({setting_name: s[setting_name]}, signature='sa{sv}')
+        return dbus.Dictionary({}, signature='sa{sv}')
+
+    @dbus.service.method(IF_CONN, in_signature='a{sa{sv}}')
+    def Update(self, settings):
+        self.core.update_connection(self, unwrap(settings))
+
+    @dbus.service.method(IF_CONN, in_signature='a{sa{sv}}')
+    def UpdateUnsaved(self, settings):
+        self.core.update_connection(self, unwrap(settings))
+
+    @dbus.service.method(IF_CONN, in_signature='a{sa{sv}}ua{sv}', out_signature='a{sv}')
+    def Update2(self, settings, flags, args):
+        if len(settings):
+            self.core.update_connection(self, unwrap(settings))
+        return props_dict({})
+
+    @dbus.service.method(IF_CONN)
+    def Delete(self):
+        self.core.delete_connection(self)
+
+    @dbus.service.method(IF_CONN)
+    def Save(self):
+        pass
+
+    @dbus.service.method(IF_CONN)
+    def ClearSecrets(self):
+        pass
+
+    @dbus.service.signal(IF_CONN)
+    def Updated(self):
+        pass
+
+    @dbus.service.signal(IF_CONN)
+    def Removed(self):
+        pass
+
+
+class ActiveConnection(PropObject):
+    def __init__(self, bus, path, conn, dev, specific):
+        super().__init__(bus, path)
+        self.conn = conn
+        self.dev = dev
+        self.specific = specific or '/'
+        self.state = AC_ACTIVATING
+
+    def interfaces(self):
+        ip4 = self.dev.ip4.path if self.state == AC_ACTIVATED else '/'
+        return {IF_AC: {
+            'Connection': dbus.ObjectPath(self.conn.path),
+            'SpecificObject': dbus.ObjectPath(self.specific),
+            'Id': dbus.String(self.conn.name()),
+            'Uuid': dbus.String(self.conn.uuid),
+            'Type': dbus.String('802-11-wireless' if self.conn.kind == 'wifi' else '802-3-ethernet'),
+            'Devices': oa([self.dev.path]),
+            'State': dbus.UInt32(self.state),
+            'StateFlags': dbus.UInt32(0),
+            'Default': dbus.Boolean(self.state == AC_ACTIVATED and self.dev.has_default),
+            'Ip4Config': dbus.ObjectPath(ip4),
+            'Dhcp4Config': OBJ_NONE,
+            'Default6': dbus.Boolean(False),
+            'Ip6Config': OBJ_NONE,
+            'Dhcp6Config': OBJ_NONE,
+            'Vpn': dbus.Boolean(False),
+            'Master': OBJ_NONE,
+            'Controller': OBJ_NONE,
+        }}
+
+    @dbus.service.signal(IF_AC, signature='uu')
+    def StateChanged(self, state, reason):
+        pass
+
+    def set_state(self, st, reason=0):
+        if st == self.state:
+            return
+        self.state = st
+        self.changed(IF_AC, 'State', 'Ip4Config', 'Default')
+        self.StateChanged(dbus.UInt32(st), dbus.UInt32(reason))
+
+
+class Device(PropObject):
+    def __init__(self, bus, path, core, ifname, dtype):
+        super().__init__(bus, path)
+        self.core = core
+        self.ifname = ifname
+        self.dtype = dtype          # 1 ethernet, 2 wifi
+        self.state = DEV_UNAVAILABLE
+        self.reason = REASON_NONE
+        self.ac = None
+        self.hwaddr = ''
+        self.carrier = False
+        self.has_default = False
+        self.ip4 = IP4Config(bus, path.replace('/Devices/', '/IP4Config/'))
+        self.ip4addr = 0
+
+    def available_connections(self):
+        if self.dtype == 2:
+            vis = {a.ssid for a in self.visible_aps()} if self.radio else set()
+            return [c.path for c in self.core.connections.values()
+                    if c.kind == 'wifi' and (c.ssid in vis or (self.ac and self.ac.conn is c))]
+        return [c.path for c in self.core.connections.values() if c.kind == 'wired' and c.ifname == self.ifname]
+
+    def dev_props(self):
+        return {
+            'Udi': dbus.String('/sys/class/net/' + self.ifname),
+            'Path': dbus.String(''),
+            'Interface': dbus.String(self.ifname),
+            'IpInterface': dbus.String(self.ifname),
+            'Driver': dbus.String(self.core.driver_of(self.ifname)),
+            'DriverVersion': dbus.String(''),
+            'FirmwareVersion': dbus.String(''),
+            'Capabilities': dbus.UInt32(0x3),
+            'Ip4Address': dbus.UInt32(self.ip4addr),
+            'State': dbus.UInt32(self.state),
+            'StateReason': dbus.Struct((dbus.UInt32(self.state), dbus.UInt32(self.reason)), signature='uu'),
+            'ActiveConnection': dbus.ObjectPath(self.ac.path if self.ac else '/'),
+            'Ip4Config': dbus.ObjectPath(self.ip4.path if self.state == DEV_ACTIVATED else '/'),
+            'Dhcp4Config': OBJ_NONE,
+            'Ip6Config': OBJ_NONE,
+            'Dhcp6Config': OBJ_NONE,
+            'Managed': dbus.Boolean(True),
+            'Autoconnect': dbus.Boolean(True),
+            'FirmwareMissing': dbus.Boolean(False),
+            'NmPluginMissing': dbus.Boolean(False),
+            'DeviceType': dbus.UInt32(self.dtype),
+            'AvailableConnections': oa(self.available_connections()),
+            'PhysicalPortId': dbus.String(''),
+            'Mtu': dbus.UInt32(1500),
+            'Metered': dbus.UInt32(0),
+            'LldpNeighbors': dbus.Array([], signature='a{sv}'),
+            'Real': dbus.Boolean(True),
+            'Ip4Connectivity': dbus.UInt32(CONN_FULL if self.state == DEV_ACTIVATED and self.has_default
+                                           else CONN_NONE),
+            'Ip6Connectivity': dbus.UInt32(CONN_NONE),
+            'InterfaceFlags': dbus.UInt32(0x1 if self.state != DEV_UNAVAILABLE else 0),
+            'HwAddress': dbus.String(self.hwaddr.upper()),
+            'Ports': oa([]),
+        }
+
+    def interfaces(self):
+        d = {IF_DEV: self.dev_props()}
+        if self.dtype == 1:
+            d[IF_WIRED] = {'HwAddress': dbus.String(self.hwaddr.upper()),
+                           'PermHwAddress': dbus.String(self.hwaddr.upper()),
+                           'Speed': dbus.UInt32(1000 if self.carrier else 0),
+                           'S390Subchannels': dbus.Array([], signature='s'),
+                           'Carrier': dbus.Boolean(self.carrier)}
+        return d
+
+    def set_state(self, st, reason=REASON_NONE):
+        if st == self.state:
+            return
+        old = self.state
+        self.state, self.reason = st, reason
+        dbg('%s state %d -> %d (%d)' % (self.ifname, old, st, reason))
+        self.changed(IF_DEV, 'State', 'StateReason', 'Ip4Config', 'Ip4Connectivity', 'InterfaceFlags',
+                     'ActiveConnection')
+        self.StateChanged(dbus.UInt32(st), dbus.UInt32(old), dbus.UInt32(reason))
+        self.core.recompute()
+
+    @dbus.service.signal(IF_DEV, signature='uuu')
+    def StateChanged(self, new, old, reason):
+        pass
+
+    @dbus.service.method(IF_DEV)
+    def Disconnect(self):
+        self.core.disconnect_device(self)
+
+    @dbus.service.method(IF_DEV)
+    def Delete(self):
+        raise NMError(NM + '.Device.NotSoftware', 'Not a software device')
+
+    @dbus.service.method(IF_DEV, in_signature='a{sa{sv}}tu')
+    def Reapply(self, conn, version, flags):
+        pass
+
+    @dbus.service.method(IF_DEV, in_signature='u', out_signature='a{sa{sv}}t')
+    def GetAppliedConnection(self, flags):
+        if not self.ac:
+            raise NMError(NM + '.Device.NotActive', 'Not active')
+        return self.ac.conn.settings(False), dbus.UInt64(0)
+
+
+class WifiDevice(Device):
+    def __init__(self, bus, path, core, ifname):
+        super().__init__(bus, path, core, ifname, 2)
+        self.aps = {}           # bssid -> AccessPoint
+        self.ap_seq = 0
+        self.active_ap = None
+        self.last_scan = -1
+        self.ctrl = None
+        self.ev = None
+        self.ev_watch = None
+        self.wpa_state = ''
+        self.cur_bssid = ''
+        self.cur_ssid = None
+        self.radio = True
+        self.pending = None      # dict(conn, deadline, retried)
+
+    def interfaces(self):
+        d = super().interfaces()
+        d[IF_WIFI] = {
+            'HwAddress': dbus.String(self.hwaddr.upper()),
+            'PermHwAddress': dbus.String(self.hwaddr.upper()),
+            'Mode': dbus.UInt32(2),
+            'Bitrate': dbus.UInt32(300000 if self.state == DEV_ACTIVATED else 0),
+            'AccessPoints': oa([a.path for a in self.visible_aps()]),
+            'ActiveAccessPoint': dbus.ObjectPath(self.active_ap.path if self.active_ap else '/'),
+            'WirelessCapabilities': dbus.UInt32(0x73f),
+            'LastScan': dbus.Int64(self.last_scan),
+        }
+        return d
+
+    def visible_aps(self):
+        return [a for a in self.aps.values() if a.ssid]
+
+    # -- wpa ctrl
+    def wpa_open(self):
+        if self.ctrl:
+            return True
+        try:
+            self.ctrl = WpaCtrl(self.ifname)
+            self.ev = WpaCtrl(self.ifname, attach=True)
+            self.ev_watch = GLib.io_add_watch(self.ev.s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                              self.on_event)
+            self.ctrl.request('SET update_config 0')
+            self.ctrl.request('BSS_EXPIRE_AGE 60')     # forget APs out of range sooner (default 180 s)
+            self.ctrl.request('BSS_EXPIRE_COUNT 2')
+            log('connected to wpa_supplicant on %s' % self.ifname)
+            return True
+        except OSError as e:
+            dbg('wpa ctrl %s: %s' % (self.ifname, e))
+            self.wpa_close()
+            return False
+
+    def wpa_close(self):
+        if self.ev_watch:
+            GLib.source_remove(self.ev_watch)
+            self.ev_watch = None
+        for c in (self.ctrl, self.ev):
+            if c:
+                c.close()
+        self.ctrl = self.ev = None
+
+    def wpa(self, cmd):
+        if not self.wpa_open():
+            return 'FAIL'
+        try:
+            return self.ctrl.request(cmd)
+        except OSError as e:
+            log('wpa %s: %s' % (cmd.split()[0], e), syslog.LOG_WARNING)
+            self.wpa_close()
+            return 'FAIL'
+
+    def on_event(self, fd, cond):
+        if cond & (GLib.IO_HUP | GLib.IO_ERR):
+            self.wpa_close()
+            return False
+        ev = self.ev
+        try:
+            while self.ev is ev and ev:
+                msg = ev.s.recv(4096).decode(errors='replace')
+                self.handle_event(re.sub(r'^<\d>', '', msg))
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.wpa_close()
+            return False
+        # handle_event() may have closed the sockets (wpa_supplicant terminating)
+        return self.ev is ev and ev is not None
+
+    def handle_event(self, msg):
+        dbg('wpa event: ' + msg)
+        if msg.startswith('CTRL-EVENT-SCAN-RESULTS'):
+            self.refresh_scan()
+        elif msg.startswith('CTRL-EVENT-CONNECTED') or msg.startswith('CTRL-EVENT-DISCONNECTED'):
+            if msg.startswith('CTRL-EVENT-CONNECTED'):
+                # devd starts dhclient on link-up, before the WPA handshake is done; its first
+                # DISCOVER is lost ("No buffer space") and the retry comes ~6 s later -> kick it now
+                GLib.timeout_add(150, self.kick_dhcp)
+            GLib.timeout_add(200, self.core.poll_once)
+        elif msg.startswith('CTRL-EVENT-SSID-TEMP-DISABLED') and 'WRONG_KEY' in msg:
+            self.auth_failed()
+        elif msg.startswith('CTRL-EVENT-TERMINATING'):
+            self.wpa_close()
+
+    def kick_dhcp(self):
+        subprocess.Popen(['/usr/sbin/service', 'dhclient', 'restart', self.ifname],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for t in (1000, 2000, 3500):
+            GLib.timeout_add(t, self.core.poll_once)
+        return False
+
+    # -- scan
+    def request_scan(self):
+        r = self.wpa('SCAN')
+        dbg('SCAN -> %s' % r)
+
+    def refresh_scan(self):
+        r = self.wpa('SCAN_RESULTS')
+        if r == 'FAIL':
+            return
+        seen = set()
+        now = int(time.monotonic())
+        for line in r.splitlines()[1:]:
+            parts = line.split('\t')
+            if len(parts) < 4:
+                continue
+            bssid, freq, level, flags = parts[0].lower(), int(parts[1]), int(parts[2]), parts[3]
+            ssid = self.decode_ssid(parts[4]) if len(parts) > 4 else b''
+            seen.add(bssid)
+            ap = self.aps.get(bssid)
+            new = ap is None
+            if new:
+                self.ap_seq += 1
+                ap = AccessPoint(self.bus_, '%s/AccessPoint/%d' % (NM_PATH, self.core.next_id()), bssid)
+                self.aps[bssid] = ap
+            changed = (ap.ssid, ap.freq, ap.strength(), ap.flags) != (ssid, freq, max(0, min(100, 2 * (level + 100))), flags)
+            ap.ssid, ap.freq, ap.level, ap.flags, ap.last_seen = ssid, freq, level, flags, now
+            if new:
+                if ssid:
+                    self.core.om.added(ap)
+                    self.AccessPointAdded(dbus.ObjectPath(ap.path))
+            elif changed:
+                ap.changed(IF_AP, 'Strength', 'Ssid', 'Frequency', 'Flags', 'WpaFlags', 'RsnFlags')
+        for bssid in [b for b in self.aps if b not in seen and b != self.cur_bssid]:
+            ap = self.aps.pop(bssid)
+            if ap.ssid:
+                self.AccessPointRemoved(dbus.ObjectPath(ap.path))
+                self.core.om.removed(ap)
+            ap.destroy()
+        self.last_scan = int(time.monotonic() * 1000)
+        self.changed(IF_WIFI, 'AccessPoints', 'LastScan')
+        self.avail_check()
+
+    def avail_check(self):
+        av = self.available_connections()
+        if av != getattr(self, '_last_avail', None):
+            self._last_avail = av
+            self.changed(IF_DEV, 'AvailableConnections')
+
+    @staticmethod
+    def decode_ssid(s):
+        # wpa_supplicant escapes non-printables as \xNN, and \\ \"
+        out = bytearray()
+        i = 0
+        while i < len(s):
+            c = s[i]
+            if c == '\\' and i + 1 < len(s):
+                n = s[i + 1]
+                if n == 'x' and i + 3 < len(s):
+                    try:
+                        out.append(int(s[i + 2:i + 4], 16))
+                        i += 4
+                        continue
+                    except ValueError:
+                        pass
+                out += n.encode()
+                i += 2
+                continue
+            out += c.encode()
+            i += 1
+        return bytes(out)
+
+    @dbus.service.signal(IF_WIFI, signature='o')
+    def AccessPointAdded(self, path):
+        pass
+
+    @dbus.service.signal(IF_WIFI, signature='o')
+    def AccessPointRemoved(self, path):
+        pass
+
+    @dbus.service.method(IF_WIFI, out_signature='ao')
+    def GetAccessPoints(self):
+        return oa([a.path for a in self.visible_aps()])
+
+    @dbus.service.method(IF_WIFI, out_signature='ao')
+    def GetAllAccessPoints(self):
+        return oa([a.path for a in self.aps.values()])
+
+    @dbus.service.method(IF_WIFI, in_signature='a{sv}')
+    def RequestScan(self, options):
+        self.request_scan()
+
+    # -- state
+    def wpa_status(self):
+        r = self.wpa('STATUS')
+        st = {}
+        for line in r.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                st[k] = v
+        return st
+
+    def net_id(self, ssid):
+        r = self.wpa('LIST_NETWORKS')
+        for line in r.splitlines()[1:]:
+            p = line.split('\t')
+            if len(p) >= 2 and self.decode_ssid(p[1]) == ssid and p[1] != '':
+                return p[0]
+        return None
+
+    def ensure_runtime_network(self, conn, block):
+        """Make wpa_supplicant's runtime list match the conf block for conn.ssid; return id."""
+        nid = self.net_id(conn.ssid)
+        if nid is None:
+            nid = self.wpa('ADD_NETWORK').strip()
+            if not nid.isdigit():
+                return None
+        self.wpa('SET_NETWORK %s ssid %s' % (nid, block['kv']['ssid'].strip()))
+        km = block['kv'].get('key_mgmt', 'WPA-PSK').strip()
+        self.wpa('SET_NETWORK %s key_mgmt %s' % (nid, km))
+        if 'psk' in block['kv']:
+            self.wpa('SET_NETWORK %s psk %s' % (nid, block['kv']['psk'].strip()))
+        if 'SAE' in km.upper():
+            self.wpa('SET_NETWORK %s ieee80211w 1' % nid)
+        if block['kv'].get('scan_ssid', '0').strip() == '1':
+            self.wpa('SET_NETWORK %s scan_ssid 1' % nid)
+        if 'priority' in block['kv']:
+            self.wpa('SET_NETWORK %s priority %s' % (nid, block['kv']['priority'].strip()))
+        return nid
+
+    def remove_runtime_network(self, ssid):
+        nid = self.net_id(ssid)
+        if nid is not None:
+            self.wpa('REMOVE_NETWORK %s' % nid)
+
+    def activate(self, conn, ap_path):
+        block = conn.block()
+        if block is None:
+            raise NMError(NM + '.Settings.Connection.InvalidSetting', 'connection has no wpa block')
+        if not self.radio:
+            raise NMError(NM + '.UnknownDevice', 'Wi-Fi is disabled')
+        nid = self.ensure_runtime_network(conn, block)
+        if nid is None:
+            raise NMError(NM + '.Failed', 'wpa_supplicant refused the network')
+        log('%s: activating %r (net %s)' % (self.ifname, conn.name(), nid))
+        self.core.set_active(self, conn, ap_path)
+        gen = self.act_gen = getattr(self, 'act_gen', 0) + 1
+        self.pending = {'conn': conn, 'deadline': time.monotonic() + 35, 'prompted': False,
+                        'nid': nid, 'gen': gen, 'kicked': False}
+        self.set_state(DEV_PREPARE)
+        st = self.wpa_status().get('wpa_state', '')
+        if st not in ('DISCONNECTED', 'INACTIVE', 'INTERFACE_DISABLED', ''):
+            # LinuxKPI net80211 (iwlwifi) can't go AUTH->AUTH / RUN->AUTH to another BSS:
+            # association silently times out.  Drop the link fully (-> INIT) first.
+            self.wpa('DISCONNECT')
+            GLib.timeout_add(700, self._select, gen)
+        else:
+            self._select(gen)
+        self.set_state(DEV_CONFIG)
+        GLib.timeout_add(12000, self._watchdog, gen)
+
+    def _select(self, gen):
+        if self.pending and self.pending.get('gen') == gen:
+            self.wpa('SELECT_NETWORK %s' % self.pending['nid'])  # disables the others until re-enabled
+            GLib.timeout_add(300, self.core.poll_once)
+        return False
+
+    def _watchdog(self, gen):
+        """Association stuck (driver state machine wedged): bounce the interface once and retry."""
+        p = self.pending
+        if not p or p.get('gen') != gen or p['kicked'] or p['prompted'] or self.state == DEV_NEED_AUTH:
+            return False
+        if self.wpa_status().get('wpa_state') == 'COMPLETED' and \
+                self.core.wifi_conn(self.decode_ssid(self.wpa_status().get('ssid', ''))) is p['conn']:
+            return False
+        p['kicked'] = True
+        p['deadline'] = max(p['deadline'], time.monotonic() + 20)
+        log('%s: association stuck, resetting interface' % self.ifname, syslog.LOG_WARNING)
+        self.wpa('DISCONNECT')
+        run('/sbin/ifconfig', self.ifname, 'down')
+        run('/sbin/ifconfig', self.ifname, 'up')
+        GLib.timeout_add(1500, self._select, gen)
+        return False
+
+    def reenable_all(self):
+        """SELECT_NETWORK disables every other network; restore their autoconnect."""
+        r = self.wpa('LIST_NETWORKS')
+        for line in r.splitlines()[1:]:
+            p = line.split('\t')
+            if len(p) < 4 or '[DISABLED]' not in p[3]:
+                continue
+            ssid = self.decode_ssid(p[1])
+            b = self.core.conf.find(ssid) if p[1] else None
+            if p[1] == '' or (b and b['kv'].get('disabled', '0').strip() == '1'):
+                continue
+            self.wpa('ENABLE_NETWORK %s' % p[0])
+
+    def auth_failed(self):
+        if not self.pending or self.pending['prompted']:
+            if self.ac:
+                self.core.fail_active(self, REASON_NO_SECRETS)
+            return
+        self.pending['prompted'] = True
+        self.pending['deadline'] = time.monotonic() + 120
+        self.set_state(DEV_NEED_AUTH, REASON_NO_SECRETS)
+        conn = self.pending['conn']
+        self.core.ask_secrets(conn, '802-11-wireless-security', request_new=True,
+                              done=lambda s: self.got_secrets(conn, s))
+
+    def got_secrets(self, conn, secrets):
+        if not self.pending or self.pending['conn'] is not conn:
+            return
+        psk = (secrets or {}).get('802-11-wireless-security', {}).get('psk')
+        if not psk:
+            self.core.fail_active(self, REASON_NO_SECRETS)
+            return
+        self.core.store_wifi(conn.ssid, psk=psk)
+        nid = self.ensure_runtime_network(conn, conn.block())
+        self.pending['deadline'] = time.monotonic() + 30
+        self.set_state(DEV_CONFIG)
+        if nid is not None:
+            self.wpa('SELECT_NETWORK %s' % nid)
+
+    def poll(self):
+        """Update link/IP state from wpa_supplicant + ifconfig."""
+        self.avail_check()
+        info = self.core.ifinfo(self.ifname)
+        self.hwaddr = info.get('ether', self.hwaddr)
+        radio_up = info.get('up', False)
+        if not radio_up and self.pending and self.pending.get('kicked'):
+            radio_up = True     # our own down/up bounce, not Wi-Fi switched off
+        if radio_up != self.radio:
+            self.radio = radio_up
+            self.core.radio_changed()
+        if not self.radio:
+            if self.ac:
+                self.core.drop_active(self, REASON_USER)
+            self.set_state(DEV_UNAVAILABLE)
+            return
+        st = self.wpa_status()
+        if not st:
+            self.set_state(DEV_UNAVAILABLE)
+            return
+        self.wpa_state = st.get('wpa_state', '')
+        bssid = st.get('bssid', '').lower() if self.wpa_state == 'COMPLETED' else ''
+        if bssid != self.cur_bssid:
+            self.cur_bssid = bssid
+            self.active_ap = self.aps.get(bssid) if bssid else None
+            if bssid and not self.active_ap:
+                self.refresh_scan()
+                self.active_ap = self.aps.get(bssid)
+            self.changed(IF_WIFI, 'ActiveAccessPoint', 'Bitrate')
+        if self.wpa_state == 'COMPLETED':
+            ssid = self.decode_ssid(st.get('ssid', ''))
+            conn = self.core.wifi_conn(ssid)
+            if conn is None:
+                if self.pending and time.monotonic() > self.pending['deadline']:
+                    self.core.fail_active(self, REASON_SUPPLICANT_TIMEOUT)
+                return
+            if self.pending and self.pending['conn'] is not conn:
+                if time.monotonic() > self.pending['deadline']:
+                    self.core.fail_active(self, REASON_SUPPLICANT_TIMEOUT)
+                return   # still switching
+            if not self.ac or self.ac.conn is not conn:
+                self.core.set_active(self, conn, self.active_ap.path if self.active_ap else '/')
+            if self.pending:
+                self.pending = None
+                self.reenable_all()
+            self.update_ip(info)
+            if self.ip4.addrs:
+                self.core.activated(self)
+            else:
+                self.set_state(DEV_IP_CONFIG)
+        else:
+            if self.pending:
+                if time.monotonic() > self.pending['deadline']:
+                    self.pending = None
+                    self.reenable_all()
+                    self.core.fail_active(self, REASON_SUPPLICANT_TIMEOUT)
+                elif self.state not in (DEV_NEED_AUTH,):
+                    self.set_state(DEV_CONFIG)
+                return
+            if self.ac:
+                self.core.drop_active(self, REASON_CARRIER)
+            self.set_state(DEV_DISCONNECTED)
+
+    def update_ip(self, info):
+        addrs = info.get('inet', [])
+        gw = self.core.default_gw(self.ifname)
+        dns = self.core.nameservers()
+        new = (addrs, gw or '', dns)
+        if (self.ip4.addrs, self.ip4.gateway, self.ip4.dns) != new:
+            self.ip4.addrs, self.ip4.gateway, self.ip4.dns = new
+            self.ip4.changed(IF_IP4, 'Addresses', 'AddressData', 'Gateway', 'NameserverData', 'Nameservers')
+            self.ip4addr = int(ip_to_u32(addrs[0][0])) if addrs else 0
+            self.changed(IF_DEV, 'Ip4Address')
+        hd = bool(gw)
+        if hd != self.has_default:
+            self.has_default = hd
+            if self.ac:
+                self.ac.changed(IF_AC, 'Default')
+            self.changed(IF_DEV, 'Ip4Connectivity')
+
+
+class WiredDevice(Device):
+    def __init__(self, bus, path, core, ifname):
+        super().__init__(bus, path, core, ifname, 1)
+
+    def poll(self):
+        info = self.core.ifinfo(self.ifname)
+        self.hwaddr = info.get('ether', self.hwaddr)
+        carrier = info.get('status') == 'active'
+        if carrier != self.carrier:
+            self.carrier = carrier
+            self.changed(IF_WIRED, 'Carrier', 'Speed')
+        if not carrier:
+            if self.ac:
+                self.core.drop_active(self, REASON_CARRIER)
+            self.set_state(DEV_UNAVAILABLE, REASON_CARRIER)
+            return
+        conn = self.core.wired_conn(self.ifname)
+        addrs = info.get('inet', [])
+        gw = self.core.default_gw(self.ifname)
+        if (self.ip4.addrs, self.ip4.gateway) != (addrs, gw or ''):
+            self.ip4.addrs, self.ip4.gateway, self.ip4.dns = addrs, gw or '', self.core.nameservers()
+            self.ip4.changed(IF_IP4, 'Addresses', 'AddressData', 'Gateway', 'NameserverData', 'Nameservers')
+        self.has_default = bool(gw)
+        if self.core.wired_down.get(self.ifname):
+            self.set_state(DEV_DISCONNECTED)
+            return
+        if not self.ac:
+            self.core.set_active(self, conn, '/')
+        if addrs:
+            self.core.activated(self)
+        else:
+            self.set_state(DEV_IP_CONFIG)
+
+    def activate(self, conn, ap_path):
+        self.core.wired_down[self.ifname] = False
+        run('/usr/sbin/service', 'dhclient', 'quietstart', self.ifname)
+        self.core.set_active(self, conn, '/')
+        self.set_state(DEV_IP_CONFIG)
+
+
+# ---------------------------------------------------------------- manager
+
+class Settings(PropObject):
+    def __init__(self, bus, core):
+        super().__init__(bus, NM_PATH + '/Settings')
+        self.core = core
+
+    def interfaces(self):
+        return {IF_SETTINGS: {'Connections': oa([c.path for c in self.core.connections.values()]),
+                              'Hostname': dbus.String(socket.gethostname()),
+                              'CanModify': dbus.Boolean(True),
+                              'VersionId': dbus.UInt64(0)}}
+
+    @dbus.service.method(IF_SETTINGS, out_signature='ao')
+    def ListConnections(self):
+        return oa([c.path for c in self.core.connections.values()])
+
+    @dbus.service.method(IF_SETTINGS, in_signature='s', out_signature='o')
+    def GetConnectionByUuid(self, u):
+        for c in self.core.connections.values():
+            if c.uuid == u:
+                return dbus.ObjectPath(c.path)
+        raise NMError(NM + '.Settings.InvalidConnection', 'No connection with UUID ' + u)
+
+    @dbus.service.method(IF_SETTINGS, in_signature='a{sa{sv}}', out_signature='o')
+    def AddConnection(self, settings):
+        return dbus.ObjectPath(self.core.add_connection(unwrap(settings)).path)
+
+    @dbus.service.method(IF_SETTINGS, in_signature='a{sa{sv}}', out_signature='o')
+    def AddConnectionUnsaved(self, settings):
+        return dbus.ObjectPath(self.core.add_connection(unwrap(settings)).path)
+
+    @dbus.service.method(IF_SETTINGS, in_signature='a{sa{sv}}ua{sv}', out_signature='oa{sv}')
+    def AddConnection2(self, settings, flags, args):
+        return dbus.ObjectPath(self.core.add_connection(unwrap(settings)).path), props_dict({})
+
+    @dbus.service.method(IF_SETTINGS, in_signature='as', out_signature='bas')
+    def LoadConnections(self, files):
+        self.core.reload_conf()
+        return True, dbus.Array([], signature='s')
+
+    @dbus.service.method(IF_SETTINGS, out_signature='b')
+    def ReloadConnections(self):
+        self.core.reload_conf()
+        return True
+
+    @dbus.service.method(IF_SETTINGS, in_signature='s')
+    def SaveHostname(self, name):
+        raise NMError(NM + '.Settings.NotSupported', 'Set the hostname in /etc/rc.conf')
+
+    @dbus.service.signal(IF_SETTINGS, signature='o')
+    def NewConnection(self, path):
+        pass
+
+    @dbus.service.signal(IF_SETTINGS, signature='o')
+    def ConnectionRemoved(self, path):
+        pass
+
+
+class AgentManager(dbus.service.Object):
+    def __init__(self, bus, core):
+        super().__init__(bus, NM_PATH + '/AgentManager')
+        self.core = core
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='s', sender_keyword='sender')
+    def Register(self, ident, sender=None):
+        self.core.agents[sender] = ident
+        log('secret agent %s registered by %s' % (ident, sender))
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='su', sender_keyword='sender')
+    def RegisterWithCapabilities(self, ident, caps, sender=None):
+        self.Register(ident, sender=sender)
+
+    @dbus.service.method(IF_AGENTMGR, sender_keyword='sender')
+    def Unregister(self, sender=None):
+        self.core.agents.pop(sender, None)
+
+
+class DnsManager(PropObject):
+    def __init__(self, bus, core):
+        super().__init__(bus, NM_PATH + '/DnsManager')
+        self.core = core
+
+    def interfaces(self):
+        return {IF_DNS: {'Mode': dbus.String('default'), 'RcManager': dbus.String('resolvconf'),
+                         'Configuration': dbus.Array([props_dict({
+                             'nameservers': dbus.Array(self.core.nameservers(), signature='s'),
+                             'priority': dbus.Int32(100), 'vpn': dbus.Boolean(False)})], signature='a{sv}')}}
+
+
+class Manager(PropObject):
+    def __init__(self, bus, core):
+        super().__init__(bus, NM_PATH)
+        self.core = core
+
+    def interfaces(self):
+        c = self.core
+        prim = c.primary()
+        return {IF_NM: {
+            'Devices': oa([d.path for d in c.devices.values()]),
+            'AllDevices': oa([d.path for d in c.devices.values()]),
+            'Checkpoints': oa([]),
+            'NetworkingEnabled': dbus.Boolean(True),
+            'WirelessEnabled': dbus.Boolean(c.wireless_enabled()),
+            'WirelessHardwareEnabled': dbus.Boolean(True),
+            'WwanEnabled': dbus.Boolean(False),
+            'WwanHardwareEnabled': dbus.Boolean(False),
+            'WimaxEnabled': dbus.Boolean(False),
+            'WimaxHardwareEnabled': dbus.Boolean(False),
+            'RadioFlags': dbus.UInt32(0x1),
+            'ActiveConnections': oa([d.ac.path for d in c.devices.values() if d.ac]),
+            'PrimaryConnection': dbus.ObjectPath(prim.ac.path if prim else '/'),
+            'PrimaryConnectionType': dbus.String(
+                ('802-11-wireless' if prim.dtype == 2 else '802-3-ethernet') if prim else ''),
+            'Metered': dbus.UInt32(0),
+            'ActivatingConnection': dbus.ObjectPath(c.activating_path()),
+            'Startup': dbus.Boolean(False),
+            'Version': dbus.String('1.46.0'),
+            'VersionInfo': dbus.Array([dbus.UInt32((1 << 16) | (46 << 8))], signature='u'),
+            'Capabilities': dbus.Array([], signature='u'),
+            'State': dbus.UInt32(c.nm_state),
+            'Connectivity': dbus.UInt32(c.connectivity),
+            'ConnectivityCheckAvailable': dbus.Boolean(False),
+            'ConnectivityCheckEnabled': dbus.Boolean(False),
+            'ConnectivityCheckUri': dbus.String(''),
+            'GlobalDnsConfiguration': props_dict({}),
+        }}
+
+    def set_prop(self, iface, name, value):
+        if iface == IF_NM and name == 'WirelessEnabled':
+            self.core.set_wireless(bool(value))
+            return
+        super().set_prop(iface, name, value)
+
+    @dbus.service.method(IF_NM, out_signature='ao')
+    def GetDevices(self):
+        return oa([d.path for d in self.core.devices.values()])
+
+    @dbus.service.method(IF_NM, out_signature='ao')
+    def GetAllDevices(self):
+        return self.GetDevices()
+
+    @dbus.service.method(IF_NM, in_signature='s', out_signature='o')
+    def GetDeviceByIpIface(self, iface):
+        d = self.core.devices.get(iface)
+        if not d:
+            raise NMError(NM + '.UnknownDevice', 'No device ' + iface)
+        return dbus.ObjectPath(d.path)
+
+    @dbus.service.method(IF_NM, in_signature='ooo', out_signature='o')
+    def ActivateConnection(self, conn_path, dev_path, specific):
+        return dbus.ObjectPath(self.core.activate(str(conn_path), str(dev_path), str(specific)).path)
+
+    @dbus.service.method(IF_NM, in_signature='a{sa{sv}}oo', out_signature='oo')
+    def AddAndActivateConnection(self, settings, dev_path, specific):
+        conn, ac = self.core.add_and_activate(unwrap(settings), str(dev_path), str(specific))
+        return dbus.ObjectPath(conn.path), dbus.ObjectPath(ac.path)
+
+    @dbus.service.method(IF_NM, in_signature='a{sa{sv}}ooa{sv}', out_signature='ooa{sv}')
+    def AddAndActivateConnection2(self, settings, dev_path, specific, options):
+        conn, ac = self.core.add_and_activate(unwrap(settings), str(dev_path), str(specific))
+        return dbus.ObjectPath(conn.path), dbus.ObjectPath(ac.path), props_dict({})
+
+    @dbus.service.method(IF_NM, in_signature='o')
+    def DeactivateConnection(self, ac_path):
+        for d in self.core.devices.values():
+            if d.ac and d.ac.path == str(ac_path):
+                self.core.disconnect_device(d)
+                return
+        raise NMError(NM + '.ConnectionNotActive', 'Not an active connection')
+
+    @dbus.service.method(IF_NM, in_signature='b')
+    def Sleep(self, sleep):
+        pass
+
+    @dbus.service.method(IF_NM, in_signature='b')
+    def Enable(self, enable):
+        self.core.set_wireless(bool(enable))
+
+    @dbus.service.method(IF_NM, out_signature='a{ss}')
+    def GetPermissions(self):
+        perms = ['enable-disable-network', 'enable-disable-wifi', 'enable-disable-wwan',
+                 'enable-disable-wimax', 'sleep-wake', 'network-control', 'wifi.share.protected',
+                 'wifi.share.open', 'settings.modify.system', 'settings.modify.own',
+                 'settings.modify.hostname', 'settings.modify.global-dns', 'reload', 'checkpoint-rollback',
+                 'enable-disable-statistics', 'enable-disable-connectivity-check', 'wifi.scan']
+        return dbus.Dictionary({NM + '.' + p: 'yes' for p in perms}, signature='ss')
+
+    @dbus.service.method(IF_NM, out_signature='u')
+    def CheckConnectivity(self):
+        return dbus.UInt32(self.core.connectivity)
+
+    @dbus.service.method(IF_NM, out_signature='u')
+    def state(self):
+        return dbus.UInt32(self.core.nm_state)
+
+    @dbus.service.method(IF_NM, out_signature='ss')
+    def GetLogging(self):
+        return 'INFO', ''
+
+    @dbus.service.method(IF_NM, in_signature='ss')
+    def SetLogging(self, level, domains):
+        pass
+
+    @dbus.service.signal(IF_NM)
+    def CheckPermissions(self):
+        pass
+
+    @dbus.service.signal(IF_NM, signature='u')
+    def StateChanged(self, state):
+        pass
+
+    @dbus.service.signal(IF_NM, signature='o')
+    def DeviceAdded(self, path):
+        pass
+
+    @dbus.service.signal(IF_NM, signature='o')
+    def DeviceRemoved(self, path):
+        pass
+
+
+class Core:
+    def __init__(self, bus):
+        self.bus = bus
+        self._id = 0
+        self.conf = WpaConf(WPA_CONF)
+        self.connections = {}      # key -> Connection
+        self.devices = {}          # ifname -> Device
+        self.agents = {}           # bus name -> identifier
+        self.wired_down = {}
+        self.nm_state = NM_STATE_DISCONNECTED
+        self.connectivity = CONN_NONE
+        self.om = ObjManager(bus, self)
+        self.manager = Manager(bus, self)
+        self.settings = Settings(bus, self)
+        self.agentmgr = AgentManager(bus, self)
+        self.dns = DnsManager(bus, self)
+        self.sync_connections(initial=True)
+        self.discover_devices()
+        bus.add_signal_receiver(self.name_owner_changed, 'NameOwnerChanged', 'org.freedesktop.DBus',
+                                'org.freedesktop.DBus', '/org/freedesktop/DBus')
+
+    def next_id(self):
+        self._id += 1
+        return self._id
+
+    def managed(self):
+        objs = [self.manager, self.settings, self.dns] + list(self.connections.values())
+        for d in self.devices.values():
+            objs.append(d)
+            objs.append(d.ip4)
+            if d.ac:
+                objs.append(d.ac)
+            if isinstance(d, WifiDevice):
+                objs.extend(d.visible_aps())
+        return objs
+
+    def name_owner_changed(self, name, old, new):
+        if old and not new and name in self.agents:
+            self.agents.pop(name, None)
+
+    # -- system info
+    def ifinfo(self, ifname):
+        out = run('/sbin/ifconfig', ifname)
+        info = {'inet': []}
+        if not out:
+            return info
+        m = re.search(r'flags=\w+<([^>]*)>', out)
+        info['up'] = bool(m and 'UP' in m.group(1).split(','))
+        for line in out.splitlines():
+            p = line.split()
+            if not p:
+                continue
+            if p[0] == 'ether':
+                info['ether'] = p[1]
+            elif p[0] == 'inet' and len(p) >= 4:
+                mask = int(p[3], 16) if p[3].startswith('0x') else 0
+                info['inet'].append((p[1], bin(mask).count('1')))
+            elif p[0] == 'status:':
+                info['status'] = ' '.join(p[1:])
+        return info
+
+    def driver_of(self, ifname):
+        if ifname.startswith('wlan'):
+            out = run('/sbin/sysctl', '-n', 'net.wlan.%s.%%parent' % ifname[4:]).strip()
+            return re.sub(r'\d+$', '', out) or 'wlan'
+        return re.sub(r'\d+$', '', ifname)
+
+    def default_gw(self, ifname):
+        out = run('/usr/bin/netstat', '-rn4')
+        for line in out.splitlines():
+            p = line.split()
+            if len(p) >= 4 and p[0] == 'default' and p[-1] == ifname:
+                return p[1]
+        return None
+
+    def nameservers(self):
+        ns = []
+        try:
+            for line in open('/etc/resolv.conf'):
+                p = line.split()
+                if len(p) >= 2 and p[0] == 'nameserver' and re.match(r'^\d+\.\d+\.\d+\.\d+$', p[1]):
+                    ns.append(p[1])
+        except OSError:
+            pass
+        return ns
+
+    def discover_devices(self):
+        names = run('/sbin/ifconfig', '-l').split()
+        for n in names:
+            if n in self.devices:
+                continue
+            if n.startswith('wlan'):
+                d = WifiDevice(self.bus, '%s/Devices/%d' % (NM_PATH, self.next_id()), self, n)
+            elif re.match(r'^(re|em|igb|igc|ix|bge|alc|age|ale|jme|msk|sk|nfe|vr|rl|ue|axe|axge|ure|cdce|lagg)\d+$', n):
+                d = WiredDevice(self.bus, '%s/Devices/%d' % (NM_PATH, self.next_id()), self, n)
+                self.ensure_wired_conn(n)
+            else:
+                continue
+            d.bus_ = self.bus
+            self.devices[n] = d
+            log('device %s (%s)' % (n, 'wifi' if d.dtype == 2 else 'ethernet'))
+            self.om.added(d)
+            self.om.added(d.ip4)
+            self.manager.DeviceAdded(dbus.ObjectPath(d.path))
+            self.manager.changed(IF_NM, 'Devices', 'AllDevices')
+        for n in [n for n in self.devices if n not in names]:
+            d = self.devices.pop(n)
+            if d.ac:
+                self.drop_active(d, REASON_CARRIER)
+            self.manager.DeviceRemoved(dbus.ObjectPath(d.path))
+            self.om.removed(d)
+            d.ip4.destroy()
+            d.destroy()
+            self.manager.changed(IF_NM, 'Devices', 'AllDevices')
+
+    # -- connections
+    def sync_connections(self, initial=False):
+        want = {}
+        for b in self.conf.blocks:
+            ssid = WpaConf.parse_ssid(b['kv'].get('ssid'))
+            if ssid:
+                want[b'wifi:' + ssid] = ssid
+        for key, ssid in want.items():
+            if key not in self.connections:
+                c = Connection(self.bus, '%s/Settings/%d' % (NM_PATH, self.next_id()), self, 'wifi', ssid=ssid)
+                self.connections[key] = c
+                if not initial:
+                    self.om.added(c)
+                    self.settings.NewConnection(dbus.ObjectPath(c.path))
+        for key in [k for k, c in self.connections.items() if c.kind == 'wifi' and k not in want]:
+            self.remove_conn_obj(key)
+        if not initial:
+            self.settings.changed(IF_SETTINGS, 'Connections')
+            for d in self.devices.values():
+                d.changed(IF_DEV, 'AvailableConnections')
+
+    def ensure_wired_conn(self, ifname):
+        key = ('wired:' + ifname).encode()
+        if key not in self.connections:
+            c = Connection(self.bus, '%s/Settings/%d' % (NM_PATH, self.next_id()), self, 'wired', ifname=ifname)
+            self.connections[key] = c
+            self.om.added(c)
+
+    def remove_conn_obj(self, key):
+        c = self.connections.pop(key)
+        for d in self.devices.values():
+            if d.ac and d.ac.conn is c:
+                self.drop_active(d, REASON_USER)
+        c.Removed()
+        self.settings.ConnectionRemoved(dbus.ObjectPath(c.path))
+        self.om.removed(c)
+        c.destroy()
+
+    def wifi_conn(self, ssid):
+        return self.connections.get(b'wifi:' + ssid)
+
+    def wired_conn(self, ifname):
+        self.ensure_wired_conn(ifname)
+        return self.connections[('wired:' + ifname).encode()]
+
+    def reload_conf(self):
+        self.conf.load()
+        self.sync_connections()
+
+    def store_wifi(self, ssid, psk=None, key_mgmt=None, autoconnect=None, hidden=None, new_ssid=None):
+        """Create/modify the conf block for ssid; returns block."""
+        self.conf.load()
+        b = self.conf.find(ssid)
+        if b is None:
+            b = WpaConf.build(new_ssid or ssid, psk, key_mgmt or 'WPA-PSK',
+                              True if autoconnect is None else autoconnect, hidden=bool(hidden))
+            self.conf.blocks.append(b)
+        else:
+            old = b
+            km = key_mgmt or old['kv'].get('key_mgmt', 'WPA-PSK').strip()
+            if psk is None:
+                psk = WpaConf.passphrase(old)
+            keep_hash = psk is None and 'psk' in old['kv']
+            ac = (old['kv'].get('disabled', '0').strip() != '1') if autoconnect is None else autoconnect
+            hid = (old['kv'].get('scan_ssid', '0').strip() == '1') if hidden is None else hidden
+            prio = old['kv'].get('priority')
+            nb = WpaConf.build(new_ssid or ssid, psk, km, ac,
+                               priority=int(prio) if prio and prio.strip().lstrip('-').isdigit() else None,
+                               hidden=hid)
+            if keep_hash and km != 'NONE':
+                nb['raw'].insert(-1, '\tpsk=%s' % old['kv']['psk'].strip())
+                nb['kv']['psk'] = old['kv']['psk']
+            self.conf.blocks[self.conf.blocks.index(old)] = nb
+            b = nb
+        self.conf.save()
+        log('saved network %r' % (new_ssid or ssid).decode(errors='replace'))
+        return b
+
+    @staticmethod
+    def parse_settings(s):
+        conn = s.get('connection', {})
+        w = s.get('802-11-wireless', {})
+        sec = s.get('802-11-wireless-security', {})
+        ssid = w.get('ssid')
+        km = sec.get('key-mgmt')
+        wkm = {None: None, 'none': 'NONE', 'wpa-psk': 'WPA-PSK', 'sae': 'SAE', 'wpa-eap': 'WPA-EAP',
+               'owe': 'OWE'}.get(km, 'WPA-PSK')
+        if km == 'none' and sec.get('wep-key0'):
+            raise NMError(NM + '.Settings.InvalidSetting', 'WEP is not supported')
+        return {'type': conn.get('type'), 'id': conn.get('id'), 'ssid': ssid, 'key_mgmt': wkm,
+                'psk': sec.get('psk'), 'autoconnect': conn.get('autoconnect'),
+                'hidden': w.get('hidden'), 'has_security': bool(s.get('802-11-wireless-security'))}
+
+    def add_connection(self, s, ap=None):
+        p = self.parse_settings(s)
+        if p['type'] == '802-3-ethernet':
+            ifn = next((d.ifname for d in self.devices.values() if d.dtype == 1), None)
+            if not ifn:
+                raise NMError(NM + '.Settings.InvalidConnection', 'No Ethernet device')
+            return self.wired_conn(ifn)
+        if p['type'] not in (None, '802-11-wireless'):
+            raise NMError(NM + '.Settings.InvalidConnection', 'Only Wi-Fi/Ethernet are supported on FreeBSD')
+        ssid = p['ssid'] or (ap.ssid if ap else None)
+        if not ssid:
+            raise NMError(NM + '.Settings.InvalidProperty', '802-11-wireless.ssid missing')
+        km = p['key_mgmt']
+        if km is None:
+            km = ap.key_mgmt() if ap else ('WPA-PSK' if p['psk'] else 'NONE')
+            if not p['has_security'] and not ap:
+                km = 'NONE'
+        if km == 'WPA-PSK' and ap and 'SAE' in ap.flags:
+            km = ap.key_mgmt()
+        self.store_wifi(ssid, psk=p['psk'], key_mgmt=km, autoconnect=p['autoconnect'], hidden=p['hidden'])
+        self.sync_connections()
+        return self.wifi_conn(ssid)
+
+    def update_connection(self, conn, s):
+        if conn.kind != 'wifi':
+            return
+        p = self.parse_settings(s)
+        new_ssid = p['ssid'] if p['ssid'] and p['ssid'] != conn.ssid else None
+        if new_ssid and self.wifi_conn(new_ssid):
+            raise NMError(NM + '.Settings.InvalidProperty', 'A connection for that SSID already exists')
+        self.store_wifi(conn.ssid, psk=p['psk'], key_mgmt=p['key_mgmt'] if p['has_security'] else 'NONE',
+                        autoconnect=p['autoconnect'], hidden=p['hidden'], new_ssid=new_ssid)
+        wd = self.wifi_dev()
+        if new_ssid:
+            if wd:
+                wd.remove_runtime_network(conn.ssid)
+            self.sync_connections()
+            conn = self.wifi_conn(new_ssid)
+        elif wd and wd.net_id(conn.ssid) is not None:
+            nid = wd.ensure_runtime_network(conn, conn.block())
+            if nid is not None:
+                wd.wpa('%s_NETWORK %s' % ('ENABLE' if conn.autoconnect() else 'DISABLE', nid))
+        if conn:
+            conn.Updated()
+            conn.changed(IF_CONN, 'Unsaved')
+
+    def delete_connection(self, conn):
+        if conn.kind != 'wifi':
+            raise NMError(NM + '.Settings.NotSupported', 'The wired connection is built in')
+        self.conf.load()
+        b = self.conf.find(conn.ssid)
+        if b:
+            self.conf.blocks.remove(b)
+            self.conf.save()
+        wd = self.wifi_dev()
+        if wd:
+            if wd.ac and wd.ac.conn is conn:
+                wd.wpa('DISCONNECT')
+            wd.remove_runtime_network(conn.ssid)
+            if wd.ac and wd.ac.conn is conn:
+                wd.wpa('REASSOCIATE')
+        log('deleted network %r' % conn.ssid.decode(errors='replace'))
+        self.sync_connections()
+
+    # -- activation
+    def wifi_dev(self):
+        return next((d for d in self.devices.values() if d.dtype == 2), None)
+
+    def find_dev(self, path, kind):
+        for d in self.devices.values():
+            if d.path == path:
+                return d
+        if kind == 'wifi':
+            d = self.wifi_dev()
+        else:
+            d = next((d for d in self.devices.values() if d.dtype == 1), None)
+        if not d:
+            raise NMError(NM + '.UnknownDevice', 'No suitable device')
+        return d
+
+    def find_ap(self, dev, path):
+        if isinstance(dev, WifiDevice):
+            for a in dev.aps.values():
+                if a.path == path:
+                    return a
+        return None
+
+    def activate(self, conn_path, dev_path, specific):
+        conn = next((c for c in self.connections.values() if c.path == conn_path), None)
+        if not conn:
+            raise NMError(NM + '.UnknownConnection', 'No connection ' + conn_path)
+        dev = self.find_dev(dev_path, conn.kind)
+        if dev.ac and dev.ac.conn is conn and dev.state == DEV_ACTIVATED:
+            return dev.ac
+        if conn.kind == 'wifi' and conn.key_mgmt() and conn.block() and \
+                WpaConf.passphrase(conn.block()) is None and 'psk' not in conn.block()['kv']:
+            pass   # no secret stored: wpa will fail -> agent prompt
+        dev.activate(conn, specific)
+        return dev.ac
+
+    def add_and_activate(self, s, dev_path, specific):
+        p = self.parse_settings(s)
+        kind = 'wired' if p['type'] == '802-3-ethernet' else 'wifi'
+        dev = self.find_dev(dev_path, kind)
+        ap = self.find_ap(dev, specific)
+        ssid = p['ssid'] or (ap.ssid if ap else None)
+        if kind == 'wifi' and ap and ap.key_mgmt() not in ('NONE',) and not p['psk']:
+            existing = self.wifi_conn(ssid) if ssid else None
+            if not existing or WpaConf.passphrase(existing.block() or {'kv': {}, 'comments': {}}) is None:
+                # applet gave no password: store without it and let the agent ask
+                pass
+        conn = self.add_connection(s, ap=ap)
+        dev.activate(conn, specific)
+        return conn, dev.ac
+
+    def set_active(self, dev, conn, specific):
+        if dev.ac and dev.ac.conn is conn:
+            return
+        if dev.ac:
+            self.drop_active(dev, REASON_USER, keep_state=True)
+        dev.ac = ActiveConnection(self.bus, '%s/ActiveConnection/%d' % (NM_PATH, self.next_id()),
+                                  conn, dev, specific)
+        conn.timestamp = int(time.time())
+        self.om.added(dev.ac)
+        dev.changed(IF_DEV, 'ActiveConnection')
+        self.manager.changed(IF_NM, 'ActiveConnections', 'ActivatingConnection')
+        self.recompute()
+
+    def activated(self, dev):
+        if dev.ac and dev.ac.state != AC_ACTIVATED:
+            dev.set_state(DEV_ACTIVATED)
+            dev.ac.set_state(AC_ACTIVATED)
+            self.manager.changed(IF_NM, 'ActivatingConnection', 'PrimaryConnection', 'PrimaryConnectionType')
+            log('%s: connected (%s)' % (dev.ifname, dev.ac.conn.name()))
+        else:
+            dev.set_state(DEV_ACTIVATED)
+        self.recompute()
+
+    def drop_active(self, dev, reason, keep_state=False):
+        ac = dev.ac
+        if not ac:
+            return
+        dev.ac = None
+        ac.set_state(AC_DEACTIVATED, 2)
+        self.om.removed(ac)
+        ac.destroy()
+        dev.changed(IF_DEV, 'ActiveConnection')
+        self.manager.changed(IF_NM, 'ActiveConnections', 'PrimaryConnection', 'PrimaryConnectionType',
+                             'ActivatingConnection')
+        if not keep_state:
+            self.recompute()
+
+    def fail_active(self, dev, reason):
+        log('%s: activation failed (reason %d)' % (dev.ifname, reason), syslog.LOG_WARNING)
+        if isinstance(dev, WifiDevice):
+            if dev.pending:
+                dev.pending = None
+            dev.wpa('DISCONNECT')
+            dev.reenable_all()
+            dev.wpa('REASSOCIATE')
+        dev.set_state(DEV_FAILED, reason)
+        self.drop_active(dev, reason)
+        dev.set_state(DEV_DISCONNECTED, reason)
+
+    def disconnect_device(self, dev):
+        dev.set_state(DEV_DEACTIVATING, REASON_USER)
+        if isinstance(dev, WifiDevice):
+            dev.pending = None
+            dev.wpa('DISCONNECT')
+        else:
+            self.wired_down[dev.ifname] = True
+            run('/usr/sbin/service', 'dhclient', 'stop', dev.ifname)
+        self.drop_active(dev, REASON_USER)
+        dev.set_state(DEV_DISCONNECTED, REASON_USER)
+
+    # -- radio
+    def wireless_enabled(self):
+        d = self.wifi_dev()
+        return d.radio if d else False
+
+    def set_wireless(self, on):
+        d = self.wifi_dev()
+        if not d:
+            return
+        log('Wi-Fi %s' % ('on' if on else 'off'))
+        try:
+            with open(STATE_FILE, 'w') as f:
+                f.write('wifi=%d\n' % int(on))
+        except OSError:
+            pass
+        run('/sbin/ifconfig', d.ifname, 'up' if on else 'down')
+        if on:
+            GLib.timeout_add(1500, lambda: (d.wpa('RECONNECT'), d.request_scan(), False)[-1])
+        GLib.timeout_add(300, self.poll_once)
+
+    def radio_changed(self):
+        self.manager.changed(IF_NM, 'WirelessEnabled', 'RadioFlags')
+        d = self.wifi_dev()
+        if d:
+            d.avail_check()
+
+    # -- secrets
+    def ask_secrets(self, conn, setting, request_new, done):
+        if not self.agents:
+            log('no secret agent registered; cannot ask for the password', syslog.LOG_WARNING)
+            GLib.idle_add(lambda: (done(None), False)[-1])
+            return
+        sender = next(iter(self.agents))
+        flags = 0x1 | (0x2 if request_new else 0)
+        try:
+            obj = self.bus.get_object(sender, NM_PATH + '/SecretAgent')
+            obj.GetSecrets(conn.settings(False), dbus.ObjectPath(conn.path), setting,
+                           dbus.Array([], signature='s'), dbus.UInt32(flags),
+                           dbus_interface=IF_AGENT, timeout=180,
+                           reply_handler=lambda r: done(unwrap(r)),
+                           error_handler=lambda e: (log('agent GetSecrets: %s' % e), done(None)))
+        except dbus.exceptions.DBusException as e:
+            log('agent: %s' % e)
+            done(None)
+
+    # -- global state
+    def primary(self):
+        best = None
+        for d in self.devices.values():
+            if d.ac and d.ac.state == AC_ACTIVATED:
+                if best is None or (d.has_default and not best.has_default) or (d.dtype == 1 and best.dtype == 2 and d.has_default):
+                    best = d
+        return best
+
+    def activating_path(self):
+        for d in self.devices.values():
+            if d.ac and d.ac.state == AC_ACTIVATING:
+                return d.ac.path
+        return '/'
+
+    def recompute(self):
+        prim = self.primary()
+        if prim:
+            st = NM_STATE_GLOBAL if prim.has_default else NM_STATE_LOCAL
+            cy = CONN_FULL if prim.has_default else CONN_LIMITED
+        elif any(d.ac for d in self.devices.values()):
+            st, cy = NM_STATE_CONNECTING, CONN_NONE
+        else:
+            st, cy = NM_STATE_DISCONNECTED, CONN_NONE
+        if (st, cy) != (self.nm_state, self.connectivity):
+            self.nm_state, self.connectivity = st, cy
+            self.manager.changed(IF_NM, 'State', 'Connectivity', 'PrimaryConnection', 'PrimaryConnectionType')
+            self.manager.StateChanged(dbus.UInt32(st))
+
+    def poll_once(self):
+        try:
+            self.discover_devices()
+            for d in list(self.devices.values()):
+                d.poll()
+            self.recompute()
+        except Exception as e:
+            log('poll: %r' % e, syslog.LOG_ERR)
+            if DEBUG:
+                import traceback
+                traceback.print_exc()
+        return False
+
+    def tick(self):
+        self.poll_once()
+        return True
+
+    def scan_tick(self):
+        d = self.wifi_dev()
+        if d and d.radio:
+            d.request_scan()
+        return True
+
+
+def main():
+    syslog.openlog('nmd', syslog.LOG_PID, syslog.LOG_DAEMON)
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus() if USE_SESSION else dbus.SystemBus()
+    core = Core(bus)
+    try:
+        if 'wifi=0' in open(STATE_FILE).read() and not USE_SESSION:
+            d = core.wifi_dev()
+            if d:
+                run('/sbin/ifconfig', d.ifname, 'down')
+                log('Wi-Fi kept off (saved state)')
+    except OSError:
+        pass
+    name = dbus.service.BusName(NM, bus, do_not_queue=True)   # claim after objects exist
+    for d in core.devices.values():
+        if isinstance(d, WifiDevice):
+            d.refresh_scan()
+    core.poll_once()
+    GLib.timeout_add_seconds(3, core.tick)
+    GLib.timeout_add_seconds(30, core.scan_tick)
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+    log('started (%d connections, devices: %s)' % (len(core.connections), ' '.join(core.devices)))
+    loop.run()
+    for d in core.devices.values():
+        if isinstance(d, WifiDevice):
+            d.wpa_close()
+    del name
+
+
+if __name__ == '__main__':
+    main()

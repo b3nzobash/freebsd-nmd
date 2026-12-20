@@ -1,0 +1,22 @@
+#!/bin/sh
+#
+# PROVIDE: nmd
+# REQUIRE: DAEMON dbus
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+#
+# nmd: NetworkManager-compatible D-Bus service for KDE plasma-nm
+
+. /etc/rc.subr
+
+name=nmd
+rcvar=nmd_enable
+load_rc_config $name
+: ${nmd_enable:=NO}
+
+pidfile=/var/run/${name}.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+command_args="-r -R 3 -S -T ${name} -P ${pidfile} /usr/local/libexec/nmd"
+
+run_rc_command "$1"
