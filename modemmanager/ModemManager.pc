@@ -3,4 +3,4 @@ includedir=${prefix}/include
 Name: ModemManager
 Description: Mobile broadband modem management service (headers only, for ModemManagerQt on FreeBSD)
 Version: 1.22.0
-Cflags: -I${includedir}/ModemManager
+Cflags: -I${includedir}/ModemManager -I${includedir}

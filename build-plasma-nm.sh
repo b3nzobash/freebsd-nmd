@@ -28,6 +28,7 @@ fetch_kde() { [ -f "$2" ] || fetch "https://download.kde.org/stable/$1/$2"; tar 
 
 build() {   # dir, extra cmake args...
 	d=$1; shift
+	rm -rf "$d/build"   # stale CMake cache keeps old pkg-config results
 	cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF \
 	    -DKF_IGNORE_PLATFORM_CHECK=ON "$@"
