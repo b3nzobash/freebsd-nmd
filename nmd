@@ -1099,13 +1099,14 @@ class WifiDevice(Device):
             GLib.timeout_add(1000, self._select, gen)
             GLib.timeout_add(12000, self._watchdog, gen)
             return False
+        # Still stuck: on LinuxKPI this is a deadlock inside the kernel (net80211 scan task and the
+        # txq task wait on the wiphy lock, 2026-12-23).  "ifconfig down"/destroy/devctl detach then
+        # sleep forever in D state and even hang shutdown -> don't touch the interface, give up.
         p['kicked'] = True
-        log('%s: still stuck, resetting interface (background)' % self.ifname, syslog.LOG_WARNING)
-        self.wpa('DISCONNECT')
-        # in the background: on a wedged iwlwifi "ifconfig down" can block in the kernel
-        run_bg(('/sbin/ifconfig', self.ifname, 'down'), ('/bin/sleep', '0.5'),
-               ('/sbin/ifconfig', self.ifname, 'up'))
-        GLib.timeout_add(3000, self._select, gen)
+        log('%s: Wi-Fi driver does not respond (scan stuck in the kernel); only a reboot helps'
+            % self.ifname, syslog.LOG_ERR)
+        self.pending = None
+        self.core.fail_active(self, REASON_SUPPLICANT_TIMEOUT)
         return False
 
     def reenable_all(self):
