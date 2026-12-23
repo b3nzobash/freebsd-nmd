@@ -1961,6 +1961,10 @@ class Core:
         if isinstance(dev, WifiDevice):
             dev.pending = None
             dev.wpa('DISCONNECT')
+            # wpa_supplicant drops its BSS list on DISCONNECT: rescan now, not in 30 s,
+            # or the applet shows no networks at all
+            for t in (800, 3000):
+                GLib.timeout_add(t, lambda: (dev.request_scan(), False)[-1])
         else:
             self.wired_down[dev.ifname] = True
             self.stop_dhcp(dev.ifname)
