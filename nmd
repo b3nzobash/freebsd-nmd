@@ -22,6 +22,7 @@ USE_SESSION = '--session' in sys.argv
 STATE_FILE = '/var/db/nmd.state'          # testing on a private bus
 WPA_CONF = os.environ.get('NMD_WPA_CONF', '/etc/wpa_supplicant.conf')
 WPA_CTRL_DIR = '/var/run/wpa_supplicant'
+BACKUP_DIR = '/var/db/nmd'
 UUID_NS = uuid.UUID('6c3b6f1e-6b8e-4b7e-9d5c-6e6d64667362')
 
 NM = 'org.freedesktop.NetworkManager'
@@ -274,8 +275,34 @@ class WpaConf:
                         cur['kv'][k.strip()] = v
         if cur is not None:
             self.blocks.append(cur)
+        self.repaired = self.ensure_header()
+
+    WPA_HEADER = ['ctrl_interface=%s' % WPA_CTRL_DIR, 'eapol_version=2', 'ap_scan=1', 'fast_reauth=1']
+
+    def ensure_header(self):
+        """Without ctrl_interface wpa_supplicant runs with no control socket and nmd is blind:
+        never let the header get lost (2026-12-23: conf ended up as a single newline)."""
+        keys = {l.strip().split('=', 1)[0] for l in self.header if '=' in l and not l.strip().startswith('#')}
+        if 'ctrl_interface' in keys:
+            return False
+        missing = [l for l in self.WPA_HEADER if l.split('=', 1)[0] not in keys]
+        self.header = missing + self.header
+        log('%s had no ctrl_interface, header restored' % self.path, syslog.LOG_WARNING)
+        return True
 
     def save(self):
+        self.ensure_header()
+        try:
+            os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+            old = open(self.path).read()
+            if 'ctrl_interface' in old:
+                bak = os.path.join(BACKUP_DIR, 'wpa_supplicant.conf.last')
+                with open(bak + '.tmp', 'w') as f:
+                    f.write(old)
+                os.chmod(bak + '.tmp', 0o600)
+                os.rename(bak + '.tmp', bak)
+        except OSError:
+            pass
         out = list(self.header)
         while out and out[-1].strip() == '':
             out.pop()
@@ -285,6 +312,8 @@ class WpaConf:
         tmp = self.path + '.nmd-tmp'
         with open(tmp, 'w') as f:
             f.write('\n'.join(out) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.rename(tmp, self.path)
 
@@ -391,8 +420,8 @@ class AccessPoint(PropObject):
     def key_mgmt(self):
         """wpa_supplicant key_mgmt for a new network to this AP."""
         f = self.flags
-        if 'PSK' in f and 'SAE' in f:
-            return 'WPA-PSK SAE'
+        if 'PSK' in f:
+            return 'WPA-PSK'      # SAE (WPA3) does not work with net80211 on FreeBSD
         if 'SAE' in f:
             return 'SAE'
         if 'PSK' in f:
@@ -941,7 +970,7 @@ class WifiDevice(Device):
             if not nid.isdigit():
                 return None
         self.wpa('SET_NETWORK %s ssid %s' % (nid, block['kv']['ssid'].strip()))
-        km = block['kv'].get('key_mgmt', 'WPA-PSK').strip()
+        km = self.usable_key_mgmt(conn.ssid, block['kv'].get('key_mgmt', 'WPA-PSK').strip())
         self.wpa('SET_NETWORK %s key_mgmt %s' % (nid, km))
         if 'psk' in block['kv']:
             self.wpa('SET_NETWORK %s psk %s' % (nid, block['kv']['psk'].strip()))
@@ -952,6 +981,16 @@ class WifiDevice(Device):
         if 'priority' in block['kv']:
             self.wpa('SET_NETWORK %s priority %s' % (nid, block['kv']['priority'].strip()))
         return nid
+
+    def usable_key_mgmt(self, ssid, km):
+        """Stored SAE but the AP (in range) also/only speaks PSK -> use WPA-PSK, else wpa_supplicant
+        fails with 'Failed to select authenticated key management type'."""
+        if 'SAE' not in km.upper():
+            return km
+        aps = [a for a in self.aps.values() if a.ssid == ssid]
+        if any('PSK' in a.flags for a in aps):
+            return 'WPA-PSK'
+        return km
 
     def remove_runtime_network(self, ssid):
         nid = self.net_id(ssid)
@@ -1065,7 +1104,9 @@ class WifiDevice(Device):
         st = self.wpa_status()
         if not st:
             self.set_state(DEV_UNAVAILABLE)
+            self.heal_wpa()
             return
+        self.wpa_lost = None
         self.wpa_state = st.get('wpa_state', '')
         bssid = st.get('bssid', '').lower() if self.wpa_state == 'COMPLETED' else ''
         if bssid != self.cur_bssid:
@@ -1108,6 +1149,26 @@ class WifiDevice(Device):
             if self.ac:
                 self.core.drop_active(self, REASON_CARRIER)
             self.set_state(DEV_DISCONNECTED)
+
+    def heal_wpa(self):
+        """No answer on the wpa ctrl socket for a while: fix the conf header and restart
+        wpa_supplicant for this interface (at most once per 30 s)."""
+        now = time.monotonic()
+        if getattr(self, 'wpa_lost', None) is None:
+            self.wpa_lost = now
+            return
+        if now - self.wpa_lost < 6 or now - getattr(self, 'wpa_healed', -1e9) < 30:
+            return
+        self.wpa_healed = now
+        conf = self.core.conf
+        conf.load()
+        if conf.repaired:
+            conf.save()
+        log('%s: wpa_supplicant not reachable, restarting it' % self.ifname, syslog.LOG_WARNING)
+        subprocess.Popen(['/usr/sbin/service', 'wpa_supplicant', 'restart', self.ifname],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for t in (2000, 4000, 7000):
+            GLib.timeout_add(t, self.core.poll_once)
 
     def update_ip(self, info):
         addrs = info.get('inet', [])
@@ -1162,7 +1223,8 @@ class WiredDevice(Device):
 
     def activate(self, conn, ap_path):
         self.core.wired_down[self.ifname] = False
-        run('/usr/sbin/service', 'dhclient', 'quietstart', self.ifname)
+        subprocess.Popen(['/usr/sbin/service', 'dhclient', 'quietstart', self.ifname],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.core.set_active(self, conn, '/')
         self.set_state(DEV_IP_CONFIG)
 
@@ -1613,8 +1675,9 @@ class Core:
             km = ap.key_mgmt() if ap else ('WPA-PSK' if p['psk'] else 'NONE')
             if not p['has_security'] and not ap:
                 km = 'NONE'
-        if km == 'WPA-PSK' and ap and 'SAE' in ap.flags:
-            km = ap.key_mgmt()
+        wd = self.wifi_dev()
+        if km and wd:
+            km = wd.usable_key_mgmt(ssid, km)
         self.store_wifi(ssid, psk=p['psk'], key_mgmt=km, autoconnect=p['autoconnect'], hidden=p['hidden'])
         self.sync_connections()
         return self.wifi_conn(ssid)
@@ -1623,6 +1686,9 @@ class Core:
         if conn.kind != 'wifi':
             return
         p = self.parse_settings(s)
+        wd = self.wifi_dev()
+        if wd and p['key_mgmt']:
+            p['key_mgmt'] = wd.usable_key_mgmt(p['ssid'] or conn.ssid, p['key_mgmt'])
         new_ssid = p['ssid'] if p['ssid'] and p['ssid'] != conn.ssid else None
         if new_ssid and self.wifi_conn(new_ssid):
             raise NMError(NM + '.Settings.InvalidProperty', 'A connection for that SSID already exists')
