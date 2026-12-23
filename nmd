@@ -982,6 +982,11 @@ class WifiDevice(Device):
             self.wpa('SET_NETWORK %s priority %s' % (nid, block['kv']['priority'].strip()))
         return nid
 
+    def ap_key_mgmt(self, ssid):
+        """key_mgmt the strongest visible AP with this SSID needs, None if not in range."""
+        aps = sorted((a for a in self.aps.values() if a.ssid == ssid), key=lambda a: -a.level)
+        return aps[0].key_mgmt() if aps else None
+
     def usable_key_mgmt(self, ssid, km):
         """Stored SAE but the AP (in range) also/only speaks PSK -> use WPA-PSK, else wpa_supplicant
         fails with 'Failed to select authenticated key management type'."""
@@ -1003,6 +1008,16 @@ class WifiDevice(Device):
             raise NMError(NM + '.Settings.Connection.InvalidSetting', 'connection has no wpa block')
         if not self.radio:
             raise NMError(NM + '.UnknownDevice', 'Wi-Fi is disabled')
+        akm = self.ap_key_mgmt(conn.ssid)
+        bkm = block['kv'].get('key_mgmt', 'WPA-PSK').strip().upper()
+        need_pw = False
+        if akm == 'NONE' and bkm != 'NONE':
+            log('%s: %r is open now, dropping its password' % (self.ifname, conn.name()))
+            self.core.store_wifi(conn.ssid, key_mgmt='NONE')
+            block = conn.block()
+        elif akm and akm != 'NONE' and bkm == 'NONE':
+            log('%s: %r now needs a password' % (self.ifname, conn.name()))
+            need_pw = True
         nid = self.ensure_runtime_network(conn, block)
         if nid is None:
             raise NMError(NM + '.Failed', 'wpa_supplicant refused the network')
@@ -1012,6 +1027,9 @@ class WifiDevice(Device):
         self.pending = {'conn': conn, 'deadline': time.monotonic() + 35, 'prompted': False,
                         'nid': nid, 'gen': gen, 'kicked': False}
         self.set_state(DEV_PREPARE)
+        if need_pw:
+            self.auth_failed()          # ask the applet for the password, then got_secrets() connects
+            return
         st = self.wpa_status().get('wpa_state', '')
         if st not in ('DISCONNECTED', 'INACTIVE', 'INTERFACE_DISABLED', ''):
             # LinuxKPI net80211 (iwlwifi) can't go AUTH->AUTH / RUN->AUTH to another BSS:
@@ -1078,7 +1096,13 @@ class WifiDevice(Device):
         if not psk:
             self.core.fail_active(self, REASON_NO_SECRETS)
             return
-        self.core.store_wifi(conn.ssid, psk=psk)
+        b = conn.block()
+        km = None
+        if b and b['kv'].get('key_mgmt', 'WPA-PSK').strip().upper() == 'NONE':
+            km = self.ap_key_mgmt(conn.ssid)
+            if not km or km == 'NONE':
+                km = 'WPA-PSK'
+        self.core.store_wifi(conn.ssid, psk=psk, key_mgmt=km)
         nid = self.ensure_runtime_network(conn, conn.block())
         self.pending['deadline'] = time.monotonic() + 30
         self.set_state(DEV_CONFIG)
@@ -1195,10 +1219,21 @@ class WiredDevice(Device):
     def poll(self):
         info = self.core.ifinfo(self.ifname)
         self.hwaddr = info.get('ether', self.hwaddr)
-        carrier = info.get('status') == 'active'
-        if carrier != self.carrier:
+        carrier = info.get('status') == 'active' and info.get('up', False)
+        if not hasattr(self, 'carrier_since'):
+            # first poll after nmd (re)start: a cable that is already up counts as stable
+            self.carrier_since = time.monotonic() - 60
             self.carrier = carrier
             self.changed(IF_WIRED, 'Carrier', 'Speed')
+        elif carrier != self.carrier:
+            self.carrier = carrier
+            self.carrier_since = time.monotonic()
+            self.changed(IF_WIRED, 'Carrier', 'Speed')
+            if not carrier and info.get('inet'):
+                # stale address on a dead link keeps 'default' (and the LAN subnet) on this
+                # interface; drop it, dhclient gets it back when the link returns
+                log('%s: link lost, releasing its address' % self.ifname)
+                self.core.stop_dhcp(self.ifname)
         if not carrier:
             if self.ac:
                 self.core.drop_active(self, REASON_CARRIER)
@@ -1214,6 +1249,8 @@ class WiredDevice(Device):
         if self.core.wired_down.get(self.ifname):
             self.set_state(DEV_DISCONNECTED)
             return
+        if not addrs:
+            self.core.start_dhcp(self.ifname)
         if not self.ac:
             self.core.set_active(self, conn, '/')
         if addrs:
@@ -1223,8 +1260,9 @@ class WiredDevice(Device):
 
     def activate(self, conn, ap_path):
         self.core.wired_down[self.ifname] = False
-        subprocess.Popen(['/usr/sbin/service', 'dhclient', 'quietstart', self.ifname],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not self.carrier:
+            raise NMError(NM + '.Failed', 'No cable connected to %s' % self.ifname)
+        self.core.start_dhcp(self.ifname, force=True)
         self.core.set_active(self, conn, '/')
         self.set_state(DEV_IP_CONFIG)
 
@@ -1459,6 +1497,8 @@ class Core:
         self.devices = {}          # ifname -> Device
         self.agents = {}           # bus name -> identifier
         self.wired_down = {}
+        self.dhcp_started = {}
+        self.route_tried = {}
         self.nm_state = NM_STATE_DISCONNECTED
         self.connectivity = CONN_NONE
         self.om = ObjManager(bus, self)
@@ -1524,6 +1564,91 @@ class Core:
             if len(p) >= 4 and p[0] == 'default' and p[-1] == ifname:
                 return p[1]
         return None
+
+    # -- DHCP (own dhclient handling: works for interfaces not configured in rc.conf)
+    def dhcp_pid(self, ifname):
+        try:
+            pid = int(open('/var/run/dhclient/dhclient.%s.pid' % ifname).read().strip())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    def start_dhcp(self, ifname, force=False):
+        now = time.monotonic()
+        last = self.dhcp_started.get(ifname, -1e9)
+        if self.dhcp_pid(ifname) or (not force and now - last < 20):
+            return
+        self.dhcp_started[ifname] = now
+        log('%s: starting dhclient' % ifname)
+        subprocess.Popen(['/sbin/dhclient', '-b', ifname],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop_dhcp(self, ifname):
+        pid = self.dhcp_pid(ifname)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for a, _ in self.ifinfo(ifname).get('inet', []):
+            run('/sbin/ifconfig', ifname, 'inet', a, '-alias')
+
+    def lease_router(self, ifname):
+        try:
+            text = open('/var/db/dhclient.leases.%s' % ifname).read()
+        except OSError:
+            return None
+        r = re.findall(r'option routers ([\d.]+)', text)
+        return r[-1] if r else None
+
+    def current_default(self):
+        for line in run('/usr/bin/netstat', '-rn4').splitlines():
+            p = line.split()
+            if len(p) >= 4 and p[0] == 'default':
+                return p[1], p[-1]
+        return None
+
+    def manage_routes(self):
+        """Keep a default route on an interface that works.  Cable and Wi-Fi are usually on the same
+        LAN; FreeBSD then binds 'default' to the first interface of that subnet (re0) and ignores
+        route -ifp, so Wi-Fi showed 'connected' without Internet while re0's link was down.  Lost
+        carrier -> WiredDevice.poll drops the address (kernel falls back to wlan0); here: make sure a
+        default exists and sits on a live interface, USB tethering preferred.  Each fix is tried at
+        most once per 30 s, so a route the kernel resolves differently is never fought over."""
+        cands = {}
+        for d in self.devices.values():
+            if not d.ac or not d.ip4.addrs:
+                continue
+            if d.dtype == 1:
+                if not d.carrier or self.wired_down.get(d.ifname):
+                    continue
+                prio = 0 if re.match(r'^(ue|cdce|urndis)\d', d.ifname) else 1
+            else:
+                if getattr(d, 'wpa_state', '') != 'COMPLETED':
+                    continue
+                prio = 2
+            gw = self.lease_router(d.ifname) or self.default_gw(d.ifname)
+            if gw:
+                cands[d.ifname] = (prio, gw)
+        if not cands:
+            return False
+        best = min(cands, key=lambda n: cands[n][0])
+        cur = self.current_default()
+        if cur and cur[1] in cands and not (cands[best][0] == 0 and cur[1] != best):
+            return False
+        key = (cur, best)
+        now = time.monotonic()
+        if self.route_tried.get(key, -1e9) > now - 30:
+            return False
+        self.route_tried[key] = now
+        if cur:
+            run('/sbin/route', '-n', 'delete', 'default')
+        run('/sbin/route', '-n', 'add', 'default', cands[best][1])
+        new = self.current_default()
+        log('default route: %s -> %s' % ('%s via %s' % (cur[1], cur[0]) if cur else 'none',
+                                         '%s via %s' % (new[1], new[0]) if new else 'none'))
+        return True
 
     def nameservers(self):
         ns = []
@@ -1754,6 +1879,8 @@ class Core:
         if not conn:
             raise NMError(NM + '.UnknownConnection', 'No connection ' + conn_path)
         dev = self.find_dev(dev_path, conn.kind)
+        if conn.kind == 'wired' and conn.ifname in self.devices:
+            dev = self.devices[conn.ifname]
         if dev.ac and dev.ac.conn is conn and dev.state == DEV_ACTIVATED:
             return dev.ac
         if conn.kind == 'wifi' and conn.key_mgmt() and conn.block() and \
@@ -1773,7 +1900,10 @@ class Core:
             if not existing or WpaConf.passphrase(existing.block() or {'kv': {}, 'comments': {}}) is None:
                 # applet gave no password: store without it and let the agent ask
                 pass
-        conn = self.add_connection(s, ap=ap)
+        if kind == 'wired':
+            conn = self.wired_conn(dev.ifname)
+        else:
+            conn = self.add_connection(s, ap=ap)
         dev.activate(conn, specific)
         return conn, dev.ac
 
@@ -1833,7 +1963,7 @@ class Core:
             dev.wpa('DISCONNECT')
         else:
             self.wired_down[dev.ifname] = True
-            run('/usr/sbin/service', 'dhclient', 'stop', dev.ifname)
+            self.stop_dhcp(dev.ifname)
         self.drop_active(dev, REASON_USER)
         dev.set_state(DEV_DISCONNECTED, REASON_USER)
 
@@ -1916,6 +2046,9 @@ class Core:
             self.discover_devices()
             for d in list(self.devices.values()):
                 d.poll()
+            if self.manage_routes():
+                for d in list(self.devices.values()):
+                    d.poll()
             self.recompute()
         except Exception as e:
             log('poll: %r' % e, syslog.LOG_ERR)
