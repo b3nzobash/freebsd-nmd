@@ -1,0 +1,178 @@
+--- a/sys/dev/iwx/if_iwx.c
++++ b/sys/dev/iwx/if_iwx.c
+@@ -4656,7 +4656,11 @@
+ 
+ 	/* rssi is in 1/2db units */
+ 	rxs.c_rssi = rssi * 2;
+-	rxs.c_nf = sc->sc_noise;
++	/*
++	 * net80211 adds the two to get dBm, so this has to be what rssi was
++	 * normalized to above, not the measured noise.
++	 */
++	rxs.c_nf = IWX_MIN_DBM;
+ 
+ 	if (pad) {
+ 		rxs.c_pktflags |= IEEE80211_RX_F_DECRYPTED;
+@@ -7615,6 +7619,11 @@
+ 
+ 	IWX_ASSERT_LOCKED(sc);
+ 
++	/* Nothing to take down, e.g. after a restart of the device. */
++	if ((sc->sc_flags & (IWX_FLAG_STA_ACTIVE | IWX_FLAG_BINDING_ACTIVE |
++	    IWX_FLAG_MAC_ACTIVE)) == 0)
++		return 0;
++
+ 	iwx_unprotect_session(sc, in);
+ 
+ 	if (sc->sc_flags & IWX_FLAG_STA_ACTIVE) {
+@@ -7765,6 +7774,14 @@
+ 
+ 	IWX_ASSERT_LOCKED(sc);
+ 
++	/*
++	 * The device has been restarted since we associated (iwx_stop()): its
++	 * new firmware knows no station, and telling it to change one makes it
++	 * crash, which restarts the device, and so on forever.
++	 */
++	if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) == 0)
++		return 0;
++
+ 	err = iwx_flush_sta(sc, in);
+ 	if (err) {
+ 		printf("%s: could not flush Tx path (error %d)\n",
+@@ -7985,14 +8002,14 @@
+ 		case IEEE80211_S_RUN:
+ 			err = iwx_run_stop(sc);
+ 			if (err)
+-				goto out;
++				goto dead;
+ 			/* FALLTHROUGH */
+ 		case IEEE80211_S_ASSOC:
+ 		case IEEE80211_S_AUTH:
+ 			if (nstate <= IEEE80211_S_AUTH) {
+ 				err = iwx_deauth(sc);
+ 				if (err)
+-					goto out;
++					goto dead;
+ 			}
+ 			/* FALLTHROUGH */
+ 		case IEEE80211_S_SCAN:
+@@ -8017,6 +8034,13 @@
+ 			break;
+ 
+ 	case IEEE80211_S_AUTH:
++		/*
++		 * An earlier attempt that failed half way has left its station
++		 * in the firmware, which does not take a second one.
++		 */
++		err = iwx_deauth(sc);
++		if (err)
++			goto dead;
+ 		err = iwx_auth(vap, sc);
+ 		break;
+ 
+@@ -8030,17 +8054,62 @@
+ 		break;
+ 	}
+ 
++	goto out;
++
++dead:
++	/*
++	 * The firmware does not answer.  Restart it, and do not stay in a
++	 * state that it has forgotten: going down always works.
++	 */
++	printf("%s: firmware does not answer, restarting it\n", DEVNAME(sc));
++	if (sc->sc_flags & IWX_FLAG_HW_INITED)
++		ieee80211_restart_all(ic);
++	if (nstate < IEEE80211_S_AUTH)
++		err = 0;
+ out:
+ 	IWX_UNLOCK(sc);
+ 
+ 	return (err);
+ }
+ 
++/*
++ * Tell the access point that we leave, while the firmware still has the
++ * station to send it with: net80211 does that only after the station is gone.
++ * An access point that was not told answers the next authentication by
++ * disassociating the old session, and that breaks the new one.
++ */
++static void
++iwx_say_goodbye(struct ieee80211vap *vap, struct iwx_softc *sc)
++{
++	int i, active, queued;
++
++	IWX_LOCK(sc);
++	active = (sc->sc_flags & IWX_FLAG_STA_ACTIVE) != 0 &&
++	    (sc->sc_flags & IWX_FLAG_HW_INITED) != 0;
++	IWX_UNLOCK(sc);
++	if (!active)
++		return;
++
++	IEEE80211_SEND_MGMT(vap->iv_bss, IEEE80211_FC0_SUBTYPE_DEAUTH,
++	    IEEE80211_REASON_AUTH_LEAVE);
++
++	/* The queue is flushed next, so give the frame time to get out. */
++	for (i = 0; i < 10; i++) {
++		pause("iwxbye", MAX(1, hz / 100));
++		IWX_LOCK(sc);
++		queued = sc->txq[sc->first_data_qid].queued;
++		IWX_UNLOCK(sc);
++		if (queued == 0)
++			break;
++	}
++}
++
+ static int
+ iwx_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ {
+ 	struct iwx_vap *ivp = IWX_VAP(vap);
+ 	struct ieee80211com *ic = vap->iv_ic;
++	struct iwx_softc *sc = ic->ic_softc;
+ 	enum ieee80211_state ostate = vap->iv_state;
+ 	int err;
+ 
+@@ -8054,6 +8123,8 @@
+ 	    nstate != IEEE80211_S_AUTH)
+ 		return 0;
+ 	IEEE80211_UNLOCK(ic);
++	if (ostate == IEEE80211_S_RUN && nstate == IEEE80211_S_INIT)
++		iwx_say_goodbye(vap, sc);
+ 	err = iwx_newstate_sub(vap, nstate);
+ 	IEEE80211_LOCK(ic);
+ 	if (err == 0)
+@@ -8538,6 +8609,16 @@
+ 
+         while (sc->qfullmsk == 0 && (m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
+                 ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
++		/*
++		 * While the station is taken down its queues are going away,
++		 * but net80211 is still in RUN and hands us traffic.  Writing
++		 * to a removed queue upsets the firmware.
++		 */
++		if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) == 0 ||
++		    (sc->sc_flags & IWX_FLAG_TXFLUSH) != 0) {
++			ieee80211_tx_complete(ni, m, 1);
++			continue;
++		}
+                 if (iwx_tx(sc, m, ni) != 0) {
+                       if_inc_counter(ni->ni_vap->iv_ifp, IFCOUNTER_OERRORS, 1);
+                         continue;
+@@ -10806,12 +10887,14 @@
+ 	int err;
+ 
+ 	IWX_LOCK(sc);
+-	if (sc->sc_flags & IWX_FLAG_STA_ACTIVE) {
++	if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) != 0 &&
++	    (sc->sc_flags & IWX_FLAG_TXFLUSH) == 0) {
+ 		err = iwx_tx(sc, m, ni);
+ 		IWX_UNLOCK(sc);
+ 		return err;
+ 	} else {
+ 		IWX_UNLOCK(sc);
++		m_freem(m);
+ 		return EIO;
+ 	}
+ }
