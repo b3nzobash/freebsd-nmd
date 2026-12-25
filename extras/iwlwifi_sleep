@@ -28,13 +28,21 @@ extra_commands="suspend resume"
 load_rc_config $name
 : ${iwlwifi_sleep_enable:="NO"}
 : ${iwlwifi_sleep_wlan:="wlan0"}
-: ${iwlwifi_sleep_dev:="iwlwifi0"}
-: ${iwlwifi_sleep_pci:="pci0:0:20:3"}
+: ${iwlwifi_sleep_dev:="auto"}	# auto: parent of the wlan (iwlwifi0, iwx0, ...)
+: ${iwlwifi_sleep_pci:="auto"}	# auto: PCI selector of that card
+_state=/var/run/iwlwifi_sleep.dev
 
 _log() { /usr/bin/logger -t iwlwifi_sleep "$*"; }
 
 iwlwifi_sleep_suspend()
 {
+	local dev=${iwlwifi_sleep_dev} pci=${iwlwifi_sleep_pci}
+
+	[ "$dev" = auto ] && dev=$(sysctl -n net.wlan.devices 2>/dev/null | awk '{print $1}')
+	[ -n "$dev" ] || { _log "suspend: no Wi-Fi device"; return 0; }
+	[ "$pci" = auto ] && pci=$(pciconf -l | awk -v d="$dev" '{ split($1, a, "@");
+	    if (a[1] == d) { s = a[2]; sub(/:$/, "", s); print s; exit } }')
+	echo "$dev $pci" > $_state
 	if ifconfig ${iwlwifi_sleep_wlan} >/dev/null 2>&1; then
 		/etc/rc.d/netif stop ${iwlwifi_sleep_wlan} >/dev/null 2>&1
 		ifconfig ${iwlwifi_sleep_wlan} destroy >/dev/null 2>&1
@@ -42,27 +50,29 @@ iwlwifi_sleep_suspend()
 	# kldunload if_iwlwifi always says "Device busy"; a forced detach
 	# runs the same teardown and the attach after resume re-inits the
 	# card and reloads its firmware from scratch
-	if devctl detach -f ${iwlwifi_sleep_dev} >/dev/null 2>&1; then
-		_log "suspend: ${iwlwifi_sleep_dev} detached"
+	if devctl detach -f $dev >/dev/null 2>&1; then
+		_log "suspend: $dev detached"
 	else
-		_log "suspend: detach of ${iwlwifi_sleep_dev} failed"
+		_log "suspend: detach of $dev failed"
 	fi
 }
 
 iwlwifi_sleep_resume()
 {
-	local n
+	local n dev pci
 
-	if ! devinfo | grep -qw ${iwlwifi_sleep_dev}; then
-		devctl attach ${iwlwifi_sleep_pci} >/dev/null 2>&1 ||
-		    _log "resume: attach of ${iwlwifi_sleep_pci} failed"
+	read dev pci < $_state 2>/dev/null
+	[ -n "$pci" ] || { _log "resume: nothing was detached"; return 0; }
+	if ! devinfo | grep -qw $dev; then
+		devctl attach $pci >/dev/null 2>&1 ||
+		    _log "resume: attach of $pci failed"
 	fi
 
 	# wait for the net80211 parent (firmware load is asynchronous)
 	n=0
-	while ! sysctl -n net.wlan.devices 2>/dev/null | grep -qw iwlwifi0; do
+	while ! sysctl -n net.wlan.devices 2>/dev/null | grep -qw $dev; do
 		n=$((n + 1))
-		[ $n -gt 50 ] && { _log "resume: iwlwifi0 did not attach"; return 1; }
+		[ $n -gt 50 ] && { _log "resume: $dev did not attach"; return 1; }
 		sleep 0.2
 	done
 
@@ -72,7 +82,7 @@ iwlwifi_sleep_resume()
 	if grep -q 'wifi=0' /var/db/nmd.state 2>/dev/null; then
 		ifconfig ${iwlwifi_sleep_wlan} down
 	fi
-	_log "resume: ${iwlwifi_sleep_dev} re-attached, ${iwlwifi_sleep_wlan} up after $((n * 2 / 10))s"
+	_log "resume: $dev re-attached, ${iwlwifi_sleep_wlan} up after $((n * 2 / 10))s"
 }
 
 run_rc_command "$1"

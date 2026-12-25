@@ -1,0 +1,89 @@
+#!/bin/sh
+
+# PROVIDE: wifi_driver
+# REQUIRE: devmatch
+# BEFORE: netif
+# KEYWORD: nojail
+#
+# Pick the Wi-Fi driver for Intel AX2xx cards at boot, with automatic fallback.
+#
+# if_iwlwifi (LinuxKPI) can deadlock in the kernel when wpa_supplicant moves to
+# another BSS ("lkpi_sta_scan_to_auth: no channel set for iv_bss"); only a reboot
+# helps then.  The native if_iwx driver has no LinuxKPI layer.  This script loads
+# the drivers in order and keeps the first one that gives a net80211 device; if a
+# driver attaches but no Wi-Fi appears (e.g. missing firmware), the card is
+# detached and handed to the next driver.
+#
+# rc.conf:
+#   wifi_driver_enable="YES"
+#   wifi_driver_order="iwx iwlwifi"      # first that works wins
+#   devmatch_blocklist="if_iwx if_iwlwifi" # this script loads them, not devmatch
+#   wlans_iwx0="wlan0" wlans_iwlwifi0="wlan0"
+# Log: /var/log/messages, tag wifi_driver.  Chosen driver: /var/run/wifi_driver
+
+. /etc/rc.subr
+
+name="wifi_driver"
+desc="Load Intel Wi-Fi driver with fallback"
+rcvar="wifi_driver_enable"
+start_cmd="wifi_driver_start"
+stop_cmd=":"
+
+load_rc_config $name
+: ${wifi_driver_enable:="NO"}
+: ${wifi_driver_order:="iwx iwlwifi"}
+: ${wifi_driver_timeout:="10"}
+
+_log() { /usr/bin/logger -t wifi_driver "$*"; echo "wifi_driver: $*"; }
+
+# PCI selector of the Intel network controller (class 0x0280xx), e.g. pci0:0:20:3
+_card() {
+	pciconf -l | awk '/class=0x0280/ && /vendor=0x8086/ { sub(/^[^@]*@/, ""); sub(/:[ \t].*/, ""); print; exit }'
+}
+
+# driver currently attached to the card ("none" if unbound)
+_bound() {
+	pciconf -l | awk -v sel="$1" '{ split($1, a, "@"); s = a[2]; sub(/:$/, "", s);
+	    if (s == sel) { d = a[1]; sub(/[0-9]+$/, "", d); print d; exit } }'
+}
+
+_wait_wlan() {
+	local n=0
+	while [ -z "$(sysctl -n net.wlan.devices 2>/dev/null)" ]; do
+		n=$((n + 1))
+		[ $n -gt $((wifi_driver_timeout * 5)) ] && return 1
+		sleep 0.2
+	done
+	return 0
+}
+
+wifi_driver_start()
+{
+	local sel drv cur
+
+	sel=$(_card)
+	if [ -z "$sel" ]; then
+		_log "no Intel Wi-Fi card found"
+		return 0
+	fi
+	for drv in ${wifi_driver_order}; do
+		cur=$(_bound $sel)
+		if [ "$cur" != "$drv" ]; then
+			[ "$cur" != "none" ] && devctl detach -f $sel >/dev/null 2>&1
+			kldload -n if_$drv 2>/dev/null
+			# loading the module normally attaches it; force only if the card stayed unbound
+			sleep 0.3
+			[ "$(_bound $sel)" = "$drv" ] || devctl set driver -f $sel $drv >/dev/null 2>&1
+		fi
+		if _wait_wlan; then
+			echo $drv > /var/run/wifi_driver
+			_log "using $drv for $sel ($(sysctl -n net.wlan.devices))"
+			return 0
+		fi
+		_log "$drv gave no Wi-Fi device on $sel, trying the next driver"
+	done
+	_log "no driver from '${wifi_driver_order}' works for $sel"
+	return 1
+}
+
+run_rc_command "$1"
