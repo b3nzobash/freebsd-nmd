@@ -10,6 +10,8 @@
 # Scope: Wi-Fi station (open / WPA-PSK / SAE via passphrase), Ethernet status,
 # Wi-Fi radio on/off, saved-connection editing (SSID, password, autoconnect),
 # SecretAgent prompt on wrong/missing password.  No VPN, no hotspot, no IPv6 cfg.
+# Bluetooth tethering: every paired phone that offers it (NAP, known from bluezd)
+# is a device; connecting runs btpand(8) and dhclient on its tap interface.
 
 import os, sys, re, time, socket, subprocess, syslog, uuid, signal, struct
 import warnings
@@ -33,6 +35,7 @@ IF_CONN = NM + '.Settings.Connection'
 IF_DEV = NM + '.Device'
 IF_WIFI = NM + '.Device.Wireless'
 IF_WIRED = NM + '.Device.Wired'
+IF_BT = NM + '.Device.Bluetooth'
 IF_AP = NM + '.AccessPoint'
 IF_AC = NM + '.Connection.Active'
 IF_IP4 = NM + '.IP4Config'
@@ -50,6 +53,13 @@ REASON_NONE, REASON_USER, REASON_NO_SECRETS, REASON_SUPPLICANT_TIMEOUT, REASON_C
 AC_ACTIVATING, AC_ACTIVATED, AC_DEACTIVATING, AC_DEACTIVATED = 1, 2, 3, 4
 NM_STATE_ASLEEP, NM_STATE_DISCONNECTED, NM_STATE_CONNECTING, NM_STATE_LOCAL, NM_STATE_GLOBAL = 10, 20, 40, 50, 70
 CONN_NONE, CONN_LIMITED, CONN_FULL = 1, 3, 4
+REASON_IP_CONFIG_UNAVAILABLE, REASON_BT_FAILED = 5, 44
+TYPE_NAMES = {'wifi': '802-11-wireless', 'wired': '802-3-ethernet', 'bt': 'bluetooth'}
+BLUEZ_DEVICE = 'org.bluez.Device1'
+UUID_NAP = '00001116-0000-1000-8000-00805f9b34fb'
+BTPAND = os.environ.get('NMD_BTPAND', '/usr/sbin/btpand')
+BT_ADAPTER = 'ubt0'
+BT_TAP_FIRST = 40                         # tap40, tap41, ...
 OBJ_NONE = dbus.ObjectPath('/')
 
 
@@ -516,10 +526,11 @@ class Connection(PropObject):
     def __init__(self, bus, path, core, kind, ssid=None, ifname=None):
         super().__init__(bus, path)
         self.core = core
-        self.kind = kind            # 'wifi' | 'wired'
+        self.kind = kind            # 'wifi' | 'wired' | 'bt' (ifname: the phone's address)
+        self.title = ''             # 'bt': name of the phone
         self.ssid = ssid
         self.ifname = ifname
-        key = (b'wifi:' + ssid) if kind == 'wifi' else ('wired:%s' % ifname).encode()
+        key = (b'wifi:' + ssid) if kind == 'wifi' else ('%s:%s' % (kind, ifname)).encode()
         self.uuid = str(uuid.uuid5(UUID_NS, key.hex()))
         self.timestamp = 0
 
@@ -529,6 +540,8 @@ class Connection(PropObject):
     def name(self):
         if self.kind == 'wifi':
             return self.ssid.decode(errors='replace')
+        if self.kind == 'bt':
+            return self.title or self.ifname
         return 'Wired connection (%s)' % self.ifname
 
     def key_mgmt(self):
@@ -543,6 +556,8 @@ class Connection(PropObject):
         return 'wpa-psk'
 
     def autoconnect(self):
+        if self.kind == 'bt':
+            return False
         b = self.block()
         return not (b and b['kv'].get('disabled', '0').strip() == '1')
 
@@ -558,6 +573,12 @@ class Connection(PropObject):
                                  'route-data': dbus.Array([], signature='a{sv}')}),
              'ipv6': props_dict({'method': 'ignore', 'address-data': dbus.Array([], signature='a{sv}'),
                                  'route-data': dbus.Array([], signature='a{sv}')})}
+        if self.kind == 'bt':
+            c['type'] = dbus.String('bluetooth')
+            s['connection'] = props_dict(c)
+            s['bluetooth'] = props_dict({'bdaddr': ay(bytes.fromhex(self.ifname.replace(':', ''))),
+                                         'type': dbus.String('panu')})
+            return dbus.Dictionary(s, signature='sa{sv}')
         if self.kind == 'wired':
             c['type'] = dbus.String('802-3-ethernet')
             c['interface-name'] = dbus.String(self.ifname)
@@ -646,7 +667,7 @@ class ActiveConnection(PropObject):
             'SpecificObject': dbus.ObjectPath(self.specific),
             'Id': dbus.String(self.conn.name()),
             'Uuid': dbus.String(self.conn.uuid),
-            'Type': dbus.String('802-11-wireless' if self.conn.kind == 'wifi' else '802-3-ethernet'),
+            'Type': dbus.String(TYPE_NAMES[self.conn.kind]),
             'Devices': oa([self.dev.path]),
             'State': dbus.UInt32(self.state),
             'StateFlags': dbus.UInt32(0),
@@ -678,7 +699,7 @@ class Device(PropObject):
         super().__init__(bus, path)
         self.core = core
         self.ifname = ifname
-        self.dtype = dtype          # 1 ethernet, 2 wifi
+        self.dtype = dtype          # 1 ethernet, 2 wifi, 5 bluetooth
         self.state = DEV_UNAVAILABLE
         self.reason = REASON_NONE
         self.ac = None
@@ -791,6 +812,15 @@ class WifiDevice(Device):
         self.cur_ssid = None
         self.radio = True
         self.pending = None      # dict(conn, deadline, retried)
+        self.driver = ''
+        self.only = None         # the only network enabled in wpa_supplicant (ssid), or None: all
+        self.lost_since = None   # link gone, waiting for the same network
+        self.idle_since = None   # nothing connected and only one network allowed
+        self.bounced = 0         # interface restarts since the link was lost
+        self.bounce_until = 0
+        self.scan_asked = -1e9
+        self.weak = 0            # scans in a row that found a much better access point
+        self.roamed = -1e9
 
     def interfaces(self):
         d = super().interfaces()
@@ -821,6 +851,10 @@ class WifiDevice(Device):
             self.ctrl.request('SET update_config 0')
             self.ctrl.request('BSS_EXPIRE_AGE 60')     # forget APs out of range sooner (default 180 s)
             self.ctrl.request('BSS_EXPIRE_COUNT 2')
+            self.driver = self.core.driver_of(self.ifname)
+            # net80211's own background scans would make wpa_supplicant change networks
+            run('/sbin/ifconfig', self.ifname, '-bgscan')
+            self.only = None
             log('connected to wpa_supplicant on %s' % self.ifname)
             return True
         except OSError as e:
@@ -887,9 +921,140 @@ class WifiDevice(Device):
         return False
 
     # -- scan
+    BUSY = ('SCANNING', 'AUTHENTICATING', 'ASSOCIATING', 'ASSOCIATED', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE')
+
     def request_scan(self):
-        r = self.wpa('SCAN')
+        """Refresh the list, nothing else: after a plain SCAN wpa_supplicant moves to whatever looks
+        better, and on FreeBSD such a move breaks the connection (2026-12-25: every few minutes)."""
+        now = time.monotonic()
+        if self.pending or self.lost_since is not None or now - self.scan_asked < 10:
+            return
+        if self.wpa_status().get('wpa_state') in self.BUSY:
+            return              # it scans by itself now, and needs those results
+        self.scan_asked = now
+        r = self.wpa('SCAN TYPE=ONLY')
         dbg('SCAN -> %s' % r)
+
+    def scan_tick(self):
+        """every 30 s; while connected a scan takes air time from the traffic, so do it rarely"""
+        if self.wpa_state != 'COMPLETED' or time.monotonic() - self.scan_asked > 170:
+            self.request_scan()
+
+    def true_level(self, bssid, level):
+        """dBm.  if_iwx reports the signal relative to -100 but calls it relative to its noise
+        (-127 if not measured), so everything looked up to 27 dB weaker."""
+        if self.driver != 'iwx':
+            return level
+        m = re.search(r'^noise=(-?\d+)$', self.wpa('BSS ' + bssid), re.M)
+        if not m or int(m.group(1)) >= 0:
+            return level
+        return max(-100, min(-20, level - int(m.group(1)) - 100))
+
+    def update_signal(self):
+        """Signal of the access point in use, without a scan"""
+        ap = self.active_ap
+        if self.driver != 'iwx' or not ap:
+            return
+        for line in run('/sbin/ifconfig', self.ifname, 'list', 'sta').splitlines():
+            m = re.match(r'([0-9a-f:]{17})\s+\d+\s+\d+\s+\S+\s+([\d.]+)', line)
+            if m and m.group(1) == ap.bssid:
+                level = max(-100, min(-20, round(float(m.group(2))) - 100))
+                if abs(level - ap.level) >= 3:
+                    ap.level = level
+                    ap.changed(IF_AP, 'Strength')
+
+    # -- one network at a time
+    def networks(self):
+        """[(id, ssid, disabled)] of wpa_supplicant"""
+        out = []
+        for line in self.wpa('LIST_NETWORKS').splitlines()[1:]:
+            p = line.split('\t')
+            if len(p) >= 2 and p[0].isdigit() and p[1]:
+                out.append((p[0], self.decode_ssid(p[1]), len(p) > 3 and '[DISABLED]' in p[3]))
+        return out
+
+    def stick(self, ssid):
+        """Connected: leave wpa_supplicant no other network to jump to"""
+        for nid, name, off in self.networks():
+            if name != ssid and not off:
+                self.wpa('DISABLE_NETWORK %s' % nid)
+        self.only = ssid
+        self.idle_since = None
+
+    def connection_lost(self):
+        """The link is gone.  Give the same network 25 s to come back before any other one may
+        be used; the applet shows "connecting" meanwhile.  True while waiting."""
+        now = time.monotonic()
+        if self.lost_since is None:
+            self.lost_since, self.bounced = now, 0
+            log('%s: connection to %s lost, waiting for it' % (self.ifname, self.ac.conn.name()))
+            self.set_state(DEV_CONFIG)
+            self.ac.set_state(AC_ACTIVATING)
+            GLib.timeout_add(3500, self.nudge_lost, now, self.net_id(self.ac.conn.ssid))
+        gone = now - self.lost_since
+        if gone > 25 and now > self.bounce_until:
+            log('%s: %s did not come back, any known network will do' % (self.ifname, self.ac.conn.name()))
+            self.lost_since = None
+            self.reenable_all()
+            self.wpa('REASSOCIATE')
+            return False
+        if gone > 10 and not self.bounced:
+            self.bounce(self.net_id(self.ac.conn.ssid) if self.ac.conn.ssid else None)
+        return True
+
+    def nudge(self, nid):
+        """Try again at once.  An access point that still has our old session (we went away without
+        a goodbye) spends the first attempt on throwing it out; the next one gets through.  Left
+        alone, wpa_supplicant waits 10 s."""
+        log('%s: no answer yet, trying again' % self.ifname)
+        gen = getattr(self, 'act_gen', 0)
+        self.wpa('DISCONNECT')
+        GLib.timeout_add(500, lambda: (getattr(self, 'act_gen', 0) == gen and
+                                       self.wpa('SELECT_NETWORK %s' % nid), False)[-1])
+
+    def nudge_lost(self, since, nid):
+        if self.lost_since == since and nid is not None and self.driver == 'iwx' and \
+                self.wpa_status().get('wpa_state') in ('AUTHENTICATING', 'ASSOCIATING', 'ASSOCIATED'):
+            self.nudge(nid)
+        return False
+
+    def bounce(self, nid):
+        """Restart the interface.  if_iwx now and then stops getting through authentication after a
+        change of networks; this loads its firmware anew.  Never with iwlwifi: there "down" can hang
+        in the kernel for good."""
+        self.bounced += 1
+        if self.driver != 'iwx' or nid is None:
+            return False
+        log('%s: no answer from the network, restarting the interface' % self.ifname, syslog.LOG_WARNING)
+        self.bounce_until = time.monotonic() + 9
+        self.wpa('DISCONNECT')
+        run_bg(('/sbin/ifconfig', self.ifname, 'down'), ('/bin/sleep', '1'),
+               ('/sbin/ifconfig', self.ifname, 'up'), ('/sbin/ifconfig', self.ifname, '-bgscan'))
+        gen = getattr(self, 'act_gen', 0)
+        GLib.timeout_add(2500, lambda: (getattr(self, 'act_gen', 0) == gen and
+                                        self.wpa('SELECT_NETWORK %s' % nid), False)[-1])
+        return True
+
+    def maybe_roam(self):
+        """Another access point of the same network: go there only if ours has got weak and the other
+        is much better, twice in a row, and take the link down properly first."""
+        ap, now = self.active_ap, time.monotonic()
+        if self.wpa_state != 'COMPLETED' or not ap or self.pending or not self.ac:
+            return
+        best = max((a for a in self.aps.values() if a.ssid == ap.ssid), key=lambda a: a.level, default=ap)
+        if best is ap or ap.level > -75 or best.level < ap.level + 12:
+            self.weak = 0
+            return
+        self.weak += 1
+        if self.weak < 2 or now - self.roamed < 300:
+            return
+        nid = self.net_id(ap.ssid)
+        if nid is None:
+            return
+        log('%s: moving from %s (%d dBm) to %s (%d dBm)' % (self.ifname, ap.bssid, ap.level, best.bssid, best.level))
+        self.weak, self.roamed = 0, now
+        self.wpa('DISCONNECT')
+        GLib.timeout_add(1300, lambda: (self.wpa('SELECT_NETWORK %s' % nid), False)[-1])
 
     def refresh_scan(self):
         r = self.wpa('SCAN_RESULTS')
@@ -901,7 +1066,8 @@ class WifiDevice(Device):
             parts = line.split('\t')
             if len(parts) < 4:
                 continue
-            bssid, freq, level, flags = parts[0].lower(), int(parts[1]), int(parts[2]), parts[3]
+            bssid, freq, flags = parts[0].lower(), int(parts[1]), parts[3]
+            level = self.true_level(bssid, int(parts[2]))
             ssid = self.decode_ssid(parts[4]) if len(parts) > 4 else b''
             seen.add(bssid)
             ap = self.aps.get(bssid)
@@ -927,6 +1093,7 @@ class WifiDevice(Device):
         self.last_scan = int(time.monotonic() * 1000)
         self.changed(IF_WIFI, 'AccessPoints', 'LastScan')
         self.avail_check()
+        self.maybe_roam()
 
     def avail_check(self):
         av = self.available_connections()
@@ -1057,8 +1224,9 @@ class WifiDevice(Device):
         log('%s: activating %r (net %s)' % (self.ifname, conn.name(), nid))
         self.core.set_active(self, conn, ap_path)
         gen = self.act_gen = getattr(self, 'act_gen', 0) + 1
-        self.pending = {'conn': conn, 'deadline': time.monotonic() + 35, 'prompted': False,
+        self.pending = {'conn': conn, 'deadline': time.monotonic() + 45, 'prompted': False,
                         'nid': nid, 'gen': gen, 'kicked': False}
+        self.lost_since = None
         self.set_state(DEV_PREPARE)
         if need_pw:
             self.auth_failed()          # ask the applet for the password, then got_secrets() connects
@@ -1068,15 +1236,16 @@ class WifiDevice(Device):
             # LinuxKPI net80211 (iwlwifi) can't go AUTH->AUTH / RUN->AUTH to another BSS:
             # association silently times out.  Drop the link fully (-> INIT) first.
             self.wpa('DISCONNECT')
-            GLib.timeout_add(700, self._select, gen)
+            GLib.timeout_add(1300, self._select, gen)
         else:
             self._select(gen)
         self.set_state(DEV_CONFIG)
-        GLib.timeout_add(12000, self._watchdog, gen)
+        GLib.timeout_add(4000 if self.driver == 'iwx' else 12000, self._watchdog, gen)
 
     def _select(self, gen):
         if self.pending and self.pending.get('gen') == gen:
             self.wpa('SELECT_NETWORK %s' % self.pending['nid'])  # disables the others until re-enabled
+            self.only = self.pending['conn'].ssid
             GLib.timeout_add(300, self.core.poll_once)
         return False
 
@@ -1090,6 +1259,15 @@ class WifiDevice(Device):
             return False
         stage = p.get('stage', 0)
         p['deadline'] = max(p['deadline'], time.monotonic() + 20)
+        if self.driver == 'iwx':
+            if stage < 3:
+                p['stage'] = stage + 1
+                if stage == 0:
+                    self.nudge(p['nid'])
+                else:
+                    self.bounce(p['nid'])
+                GLib.timeout_add(4000 if stage == 0 else 12000, self._watchdog, gen)
+            return False
         if stage == 0:
             # usually a scan stuck in the driver ("Reject scan trigger since one is already pending")
             p['stage'] = 1
@@ -1121,6 +1299,7 @@ class WifiDevice(Device):
             if p[1] == '' or (b and b['kv'].get('disabled', '0').strip() == '1'):
                 continue
             self.wpa('ENABLE_NETWORK %s' % p[0])
+        self.only = self.idle_since = None
 
     def auth_failed(self):
         if not self.pending or self.pending['prompted']:
@@ -1160,18 +1339,20 @@ class WifiDevice(Device):
         info = self.core.ifinfo(self.ifname)
         self.hwaddr = info.get('ether', self.hwaddr)
         radio_up = info.get('up', False)
-        if not radio_up and self.pending and self.pending.get('kicked'):
+        if not radio_up and (time.monotonic() < self.bounce_until or self.pending and self.pending.get('kicked')):
             radio_up = True     # our own down/up bounce, not Wi-Fi switched off
         if radio_up != self.radio:
             self.radio = radio_up
             self.core.radio_changed()
         if not self.radio:
+            self.lost_since = None
             if self.ac:
                 self.core.drop_active(self, REASON_USER)
             self.set_state(DEV_UNAVAILABLE)
             return
         st = self.wpa_status()
         if not st:
+            self.lost_since = None
             self.set_state(DEV_UNAVAILABLE)
             self.heal_wpa()
             return
@@ -1200,7 +1381,13 @@ class WifiDevice(Device):
                 self.core.set_active(self, conn, self.active_ap.path if self.active_ap else '/')
             if self.pending:
                 self.pending = None
-                self.reenable_all()
+                self.core.prefer(conn)       # the user's choice, also for the next start
+            if self.lost_since is not None:
+                log('%s: %s is back after %d s' % (self.ifname, conn.name(), time.monotonic() - self.lost_since))
+                self.lost_since = None
+            if self.only != ssid:
+                self.stick(ssid)
+            self.update_signal()
             self.update_ip(info)
             if self.ip4.addrs:
                 self.core.activated(self)
@@ -1216,8 +1403,16 @@ class WifiDevice(Device):
                     self.set_state(DEV_CONFIG)
                 return
             if self.ac:
+                if self.connection_lost():
+                    return
                 self.core.drop_active(self, REASON_CARRIER)
             self.set_state(DEV_DISCONNECTED)
+            if self.only is None or self.wpa_state in ('DISCONNECTED', 'INACTIVE'):
+                self.idle_since = None                       # disconnected by the user, or free to choose
+            elif self.idle_since is None:
+                self.idle_since = time.monotonic()
+            elif time.monotonic() - self.idle_since > 25:
+                self.reenable_all()
 
     def heal_wpa(self):
         """No answer on the wpa ctrl socket for a while: fix the conf header and restart
@@ -1321,6 +1516,145 @@ class WiredDevice(Device):
         self.core.start_dhcp(self.ifname, force=True)
         self.core.set_active(self, conn, '/')
         self.set_state(DEV_IP_CONFIG)
+
+
+class BluetoothDevice(Device):
+    """A paired phone that shares its Internet connection over Bluetooth.
+    ifname is the tap interface, which exists only while connected."""
+
+    def __init__(self, bus, path, core, addr, title, tap):
+        super().__init__(bus, path, core, tap, 5)
+        self.addr, self.title = addr, title
+        self.hwaddr = addr
+        self.state = DEV_DISCONNECTED
+        self.proc = None                # btpand until it has gone to the background
+        self.deadline = 0
+
+    def available_connections(self):
+        return [c.path for c in self.core.connections.values() if c.kind == 'bt' and c.ifname == self.addr]
+
+    def dev_props(self):
+        d = super().dev_props()
+        d['Udi'] = dbus.String('/org/bluez/hci0/dev_' + self.addr.replace(':', '_').upper())
+        d['Interface'] = dbus.String(self.addr.upper())
+        d['IpInterface'] = dbus.String(self.ifname if self.ac else '')
+        d['Driver'] = dbus.String('bluez')
+        d['Autoconnect'] = dbus.Boolean(False)
+        return d
+
+    def interfaces(self):
+        d = super().interfaces()
+        d[IF_BT] = {'HwAddress': dbus.String(self.addr.upper()), 'Name': dbus.String(self.title),
+                    'BtCapabilities': dbus.UInt32(2)}
+        return d
+
+    def pid(self):
+        """btpand of this phone, or None"""
+        if not self.ifname:
+            return None
+        try:
+            pid = int(open('/var/run/%s.pid' % self.ifname).read().strip())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    def activate(self, conn, ap_path):
+        self.stop()
+        # a new interface every time: the last one may still be on its way out
+        self.ifname = self.core.free_tap()
+        log('%s: starting btpand on %s' % (self.title, self.ifname))
+        try:
+            self.proc = subprocess.Popen([BTPAND, '-a', self.addr, '-d', BT_ADAPTER, '-i', self.ifname,
+                                          '-S', 'NAP'], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            raise NMError(NM + '.Failed', 'btpand: %s' % e)
+        self.deadline = time.monotonic() + 60
+        self.core.set_active(self, conn, '/')
+        self.set_state(DEV_PREPARE)
+        self.changed(IF_DEV, 'IpInterface')
+        GLib.timeout_add(500, self.starting, self.proc)
+
+    def starting(self, proc):
+        """btpand stays in the foreground until the phone has answered"""
+        if self.proc is not proc:
+            return False
+        rc = proc.poll()
+        if rc is None and time.monotonic() < self.deadline:
+            return True
+        self.proc = None
+        if rc != 0:
+            if rc is None:
+                proc.kill()
+                STUCK.append(proc)
+            log('%s: no connection; is Bluetooth tethering on in the phone?' % self.title, syslog.LOG_WARNING)
+            self.fail(REASON_BT_FAILED)
+            return False
+        self.set_state(DEV_IP_CONFIG)
+        self.deadline = time.monotonic() + 40
+        self.core.start_dhcp(self.ifname, force=True)
+        return False
+
+    def poll(self):
+        if not self.ac or self.proc:
+            return
+        if not self.pid():
+            # the phone refused (tethering off), went away or switched it off
+            log('%s: the phone closed the connection%s' % (
+                self.title, '' if self.state == DEV_ACTIVATED else '; is Bluetooth tethering on in it?'))
+            return self.fail(REASON_BT_FAILED if self.state != DEV_ACTIVATED else REASON_CARRIER)
+        info = self.core.ifinfo(self.ifname)
+        addrs = info.get('inet', [])
+        gw = self.core.default_gw(self.ifname) or ''
+        new = (addrs, gw or self.core.lease_router(self.ifname) or '', self.core.nameservers())
+        if (self.ip4.addrs, self.ip4.gateway, self.ip4.dns) != new:
+            self.ip4.addrs, self.ip4.gateway, self.ip4.dns = new
+            self.ip4.changed(IF_IP4, 'Addresses', 'AddressData', 'Gateway', 'NameserverData', 'Nameservers')
+            self.ip4addr = int(ip_to_u32(addrs[0][0])) if addrs else 0
+            self.changed(IF_DEV, 'Ip4Address')
+        if bool(gw) != self.has_default:
+            self.has_default = bool(gw)
+            self.ac.changed(IF_AC, 'Default')
+            self.changed(IF_DEV, 'Ip4Connectivity')
+        if addrs:
+            self.core.activated(self)
+        elif self.state == DEV_ACTIVATED:
+            self.set_state(DEV_IP_CONFIG)
+            self.deadline = time.monotonic() + 40
+            self.core.start_dhcp(self.ifname)
+        elif time.monotonic() > self.deadline:
+            log('%s: the phone gave no address' % self.title, syslog.LOG_WARNING)
+            self.fail(REASON_IP_CONFIG_UNAVAILABLE)
+        else:
+            self.core.start_dhcp(self.ifname)
+
+    def fail(self, reason):
+        self.stop()
+        self.set_state(DEV_FAILED, reason)
+        self.core.drop_active(self, reason)
+        self.set_state(DEV_DISCONNECTED, reason)
+
+    def stop(self):
+        """btpand, dhclient and the interface go away"""
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            p.kill()
+            STUCK.append(p)
+        exists = self.ifname and self.ifname in run('/sbin/ifconfig', '-g', 'tap').split()
+        if exists:
+            self.core.stop_dhcp(self.ifname)
+        pid = self.pid()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if exists:
+            run_bg(('/bin/sleep', '1'), ('/sbin/resolvconf', '-d', self.ifname),
+                   ('/sbin/ifconfig', self.ifname, 'destroy'))
+        self.ip4.addrs, self.ip4.gateway, self.ip4.dns = [], '', []
+        self.ip4addr, self.has_default = 0, False
 
 
 # ---------------------------------------------------------------- manager
@@ -1436,7 +1770,7 @@ class Manager(PropObject):
             'ActiveConnections': oa([d.ac.path for d in c.devices.values() if d.ac]),
             'PrimaryConnection': dbus.ObjectPath(prim.ac.path if prim else '/'),
             'PrimaryConnectionType': dbus.String(
-                ('802-11-wireless' if prim.dtype == 2 else '802-3-ethernet') if prim else ''),
+                TYPE_NAMES[prim.ac.conn.kind] if prim else ''),
             'Metered': dbus.UInt32(0),
             'ActivatingConnection': dbus.ObjectPath(c.activating_path()),
             'Startup': dbus.Boolean(False),
@@ -1562,8 +1896,11 @@ class Core:
         self.settings = Settings(bus, self)
         self.agentmgr = AgentManager(bus, self)
         self.dns = DnsManager(bus, self)
+        self.phones = {}           # D-Bus path in bluezd -> Device1 properties
         self.sync_connections(initial=True)
         self.discover_devices()
+        self.kill_btpand()
+        self.watch_bluez()
         bus.add_signal_receiver(self.name_owner_changed, 'NameOwnerChanged', 'org.freedesktop.DBus',
                                 'org.freedesktop.DBus', '/org/freedesktop/DBus')
 
@@ -1585,6 +1922,96 @@ class Core:
     def name_owner_changed(self, name, old, new):
         if old and not new and name in self.agents:
             self.agents.pop(name, None)
+
+    # -- phones, from bluezd
+    def watch_bluez(self):
+        self.bus.add_signal_receiver(lambda p, i: self.phone_added(p, i), 'InterfacesAdded', IF_OM, 'org.bluez')
+        self.bus.add_signal_receiver(self.phone_removed, 'InterfacesRemoved', IF_OM, 'org.bluez')
+        self.bus.add_signal_receiver(self.phone_changed, 'PropertiesChanged', IF_PROPS, 'org.bluez',
+                                     path_keyword='path')
+        self.bus.watch_name_owner('org.bluez', self.bluez_owner)
+
+    def bluez_owner(self, owner):
+        self.phones.clear()
+        if not owner:
+            return self.sync_phones()
+
+        def ok(objs):
+            for p, i in objs.items():
+                if BLUEZ_DEVICE in i:
+                    self.phones[str(p)] = dict(i[BLUEZ_DEVICE])
+            self.sync_phones()
+        self.bus.call_async('org.bluez', '/', IF_OM, 'GetManagedObjects', '', (), ok,
+                            lambda e: log('bluezd: %s' % e))
+
+    def phone_added(self, path, ifs):
+        if BLUEZ_DEVICE in ifs:
+            self.phones[str(path)] = dict(ifs[BLUEZ_DEVICE])
+            self.sync_phones()
+
+    def phone_removed(self, path, ifs):
+        if BLUEZ_DEVICE in ifs and self.phones.pop(str(path), None) is not None:
+            self.sync_phones()
+
+    def phone_changed(self, iface, ch, inv, path=None):
+        d = self.phones.get(str(path))
+        if iface == BLUEZ_DEVICE and d is not None:
+            d.update(ch)
+            if {'Paired', 'UUIDs', 'Alias'} & {str(k) for k in ch}:
+                self.sync_phones()
+
+    def free_tap(self):
+        used = {d.ifname for d in self.devices.values()} | set(run('/sbin/ifconfig', '-l').split())
+        return next(t for t in ('tap%d' % n for n in range(BT_TAP_FIRST, 1000)) if t not in used)
+
+    def kill_btpand(self):
+        """left over from an nmd that was killed"""
+        for t in run('/sbin/ifconfig', '-g', 'tap').split():
+            if int(t[3:]) >= BT_TAP_FIRST:
+                try:
+                    os.kill(int(open('/var/run/%s.pid' % t).read().strip()), signal.SIGTERM)
+                    run_bg(('/bin/sleep', '1'), ('/sbin/ifconfig', t, 'destroy'))
+                except (OSError, ValueError):
+                    pass
+
+    def sync_phones(self):
+        want = {str(d['Address']).lower(): str(d.get('Alias') or d['Address']) for d in self.phones.values()
+                if d.get('Paired') and d.get('Address') and UUID_NAP in [str(u).lower() for u in d.get('UUIDs', [])]}
+        for addr, title in want.items():
+            key = 'bt:' + addr
+            d = self.devices.get(key)
+            if d:
+                if d.title != title:
+                    d.title = title
+                    d.changed(IF_BT, 'Name')
+                    c = self.connections[key.encode()]
+                    c.title = title
+                    c.Updated()
+                continue
+            c = Connection(self.bus, '%s/Settings/%d' % (NM_PATH, self.next_id()), self, 'bt', ifname=addr)
+            c.title = title
+            self.connections[key.encode()] = c
+            self.om.added(c)
+            self.settings.NewConnection(dbus.ObjectPath(c.path))
+            self.settings.changed(IF_SETTINGS, 'Connections')
+            d = BluetoothDevice(self.bus, '%s/Devices/%d' % (NM_PATH, self.next_id()), self, addr, title, '')
+            self.devices[key] = d
+            log('device %s (bluetooth, %s)' % (addr, title))
+            self.om.added(d)
+            self.om.added(d.ip4)
+            self.manager.DeviceAdded(dbus.ObjectPath(d.path))
+            self.manager.changed(IF_NM, 'Devices', 'AllDevices')
+        for key in [k for k, d in self.devices.items() if d.dtype == 5 and d.addr not in want]:
+            d = self.devices.pop(key)
+            d.stop()
+            self.drop_active(d, REASON_CARRIER)
+            self.remove_conn_obj(key.encode())
+            self.settings.changed(IF_SETTINGS, 'Connections')
+            self.manager.DeviceRemoved(dbus.ObjectPath(d.path))
+            self.om.removed(d)
+            d.ip4.destroy()
+            d.destroy()
+            self.manager.changed(IF_NM, 'Devices', 'AllDevices')
 
     # -- system info
     def ifinfo(self, ifname):
@@ -1680,6 +2107,10 @@ class Core:
                 if not d.carrier or self.wired_down.get(d.ifname):
                     continue
                 prio = 0 if re.match(r'^(ue|cdce|urndis)\d', d.ifname) else 1
+            elif d.dtype == 5:
+                if d.state != DEV_ACTIVATED:
+                    continue
+                prio = 3
             else:
                 if getattr(d, 'wpa_state', '') != 'COMPLETED':
                     continue
@@ -1736,7 +2167,7 @@ class Core:
             self.om.added(d.ip4)
             self.manager.DeviceAdded(dbus.ObjectPath(d.path))
             self.manager.changed(IF_NM, 'Devices', 'AllDevices')
-        for n in [n for n in self.devices if n not in names]:
+        for n in [n for n, d in self.devices.items() if n not in names and d.dtype != 5]:
             d = self.devices.pop(n)
             if d.ac:
                 self.drop_active(d, REASON_CARRIER)
@@ -1824,6 +2255,29 @@ class Core:
         log('saved network %r' % (new_ssid or ssid).decode(errors='replace'))
         return b
 
+    def prefer(self, conn):
+        """The network the user picked last comes first when several are in range"""
+        wd = self.wifi_dev()
+        self.conf.load()
+        dirty = False
+        for b in self.conf.blocks:
+            want = '10' if self.conf.parse_ssid(b['kv'].get('ssid')) == conn.ssid else None
+            have = b['kv'].get('priority', '').strip() or None
+            if want == have or want is None and have != '10':
+                continue                              # priorities set by hand stay
+            b['raw'] = [l for l in b['raw'] if not re.match(r'\s*priority\s*=', l)]
+            b['kv'].pop('priority', None)
+            if want:
+                b['raw'].insert(-1, '\tpriority=10')
+                b['kv']['priority'] = want
+            dirty = True
+        if dirty:
+            self.conf.save()
+        for nid, ssid, _ in wd.networks() if wd else []:
+            b = self.conf.find(ssid)
+            if b:
+                wd.wpa('SET_NETWORK %s priority %s' % (nid, b['kv'].get('priority', '0').strip()))
+
     @staticmethod
     def parse_settings(s):
         conn = s.get('connection', {})
@@ -1846,8 +2300,15 @@ class Core:
             if not ifn:
                 raise NMError(NM + '.Settings.InvalidConnection', 'No Ethernet device')
             return self.wired_conn(ifn)
+        if p['type'] == 'bluetooth':
+            a = (s.get('bluetooth') or {}).get('bdaddr')
+            a = ':'.join('%02x' % b for b in a) if isinstance(a, (bytes, list)) else str(a).lower()
+            c = self.connections.get(('bt:' + a).encode())
+            if not c:
+                raise NMError(NM + '.Settings.InvalidConnection', 'No paired phone %s with tethering' % a)
+            return c
         if p['type'] not in (None, '802-11-wireless'):
-            raise NMError(NM + '.Settings.InvalidConnection', 'Only Wi-Fi/Ethernet are supported on FreeBSD')
+            raise NMError(NM + '.Settings.InvalidConnection', 'Only Wi-Fi, Ethernet and Bluetooth tethering are supported on FreeBSD')
         ssid = p['ssid'] or (ap.ssid if ap else None)
         if not ssid:
             raise NMError(NM + '.Settings.InvalidProperty', '802-11-wireless.ssid missing')
@@ -1884,14 +2345,15 @@ class Core:
         elif wd and wd.net_id(conn.ssid) is not None:
             nid = wd.ensure_runtime_network(conn, conn.block())
             if nid is not None:
-                wd.wpa('%s_NETWORK %s' % ('ENABLE' if conn.autoconnect() else 'DISABLE', nid))
+                if wd.only is None or not conn.autoconnect() and wd.only != conn.ssid:
+                    wd.wpa('%s_NETWORK %s' % ('ENABLE' if conn.autoconnect() else 'DISABLE', nid))
         if conn:
             conn.Updated()
             conn.changed(IF_CONN, 'Unsaved')
 
     def delete_connection(self, conn):
         if conn.kind != 'wifi':
-            raise NMError(NM + '.Settings.NotSupported', 'The wired connection is built in')
+            raise NMError(NM + '.Settings.NotSupported', 'This connection is built in')
         self.conf.load()
         b = self.conf.find(conn.ssid)
         if b:
@@ -1903,6 +2365,7 @@ class Core:
                 wd.wpa('DISCONNECT')
             wd.remove_runtime_network(conn.ssid)
             if wd.ac and wd.ac.conn is conn:
+                wd.reenable_all()
                 wd.wpa('REASSOCIATE')
         log('deleted network %r' % conn.ssid.decode(errors='replace'))
         self.sync_connections()
@@ -1918,7 +2381,7 @@ class Core:
         if kind == 'wifi':
             d = self.wifi_dev()
         else:
-            d = next((d for d in self.devices.values() if d.dtype == 1), None)
+            d = next((d for d in self.devices.values() if d.dtype == (5 if kind == 'bt' else 1)), None)
         if not d:
             raise NMError(NM + '.UnknownDevice', 'No suitable device')
         return d
@@ -1937,6 +2400,8 @@ class Core:
         dev = self.find_dev(dev_path, conn.kind)
         if conn.kind == 'wired' and conn.ifname in self.devices:
             dev = self.devices[conn.ifname]
+        if conn.kind == 'bt':
+            dev = self.devices['bt:' + conn.ifname]
         if dev.ac and dev.ac.conn is conn and dev.state == DEV_ACTIVATED:
             return dev.ac
         if conn.kind == 'wifi' and conn.key_mgmt() and conn.block() and \
@@ -1947,6 +2412,9 @@ class Core:
 
     def add_and_activate(self, s, dev_path, specific):
         p = self.parse_settings(s)
+        if p['type'] == 'bluetooth':
+            conn = self.add_connection(s)
+            return conn, self.activate(conn.path, '/', '/')
         kind = 'wired' if p['type'] == '802-3-ethernet' else 'wifi'
         dev = self.find_dev(dev_path, kind)
         ap = self.find_ap(dev, specific)
@@ -2015,12 +2483,16 @@ class Core:
     def disconnect_device(self, dev):
         dev.set_state(DEV_DEACTIVATING, REASON_USER)
         if isinstance(dev, WifiDevice):
-            dev.pending = None
+            dev.pending = dev.lost_since = None
+            dev.act_gen = getattr(dev, 'act_gen', 0) + 1     # forget delayed steps
             dev.wpa('DISCONNECT')
             # wpa_supplicant drops its BSS list on DISCONNECT: rescan now, not in 30 s,
             # or the applet shows no networks at all
             for t in (800, 3000):
                 GLib.timeout_add(t, lambda: (dev.request_scan(), False)[-1])
+        elif isinstance(dev, BluetoothDevice):
+            log('%s: disconnected' % dev.title)
+            dev.stop()
         else:
             self.wired_down[dev.ifname] = True
             self.stop_dhcp(dev.ifname)
@@ -2127,7 +2599,7 @@ class Core:
     def scan_tick(self):
         d = self.wifi_dev()
         if d and d.radio:
-            d.request_scan()
+            d.scan_tick()
         return True
 
 
@@ -2159,6 +2631,8 @@ def main():
     for d in core.devices.values():
         if isinstance(d, WifiDevice):
             d.wpa_close()
+        elif isinstance(d, BluetoothDevice):
+            d.stop()
     del name
 
 
